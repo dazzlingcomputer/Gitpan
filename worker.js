@@ -1,17 +1,17 @@
 /*!
- * Gitpan 0.1.0b
+ * Gitpan 0.1.0
  * 以 GitHub 私有仓库作为存储的网盘，运行在 Cloudflare Workers 上。
  *
  * 环境变量：
- *   PASSWORD   访问密码
- *   NAME       存储仓库所属的 GitHub 用户名（或组织名），例如：dazzlingcomputer
- *   REPO       存储仓库名称（不含用户名），例如：gitpan-storage
- *   TOKEN      GitHub API Token（需要该仓库的 Contents 读写权限）
- *   BRANCH     （可选）使用的分支，默认为仓库默认分支
+ *   PASSWORD  访问密码
+ *   NAME      存储仓库所属的 GitHub 用户名（或组织名），例如：dazzlingcomputer
+ *   REPO      存储仓库名称（不含用户名），例如：gitpan-storage
+ *   TOKEN     GitHub API Token（需要该仓库的 Contents 读写权限）
+ *   BRANCH    （可选）使用的分支，默认为仓库默认分支
  *
  * 本文件是完整的单文件 Worker（后端 + 前端页面），可直接粘贴到 Cloudflare 控制台部署。
  */
-const VERSION = '0.1.0b';
+const VERSION = '0.1.0';
 const CHUNK = 20 * 1024 * 1024; // 分片大小：20MB
 const ROOT = 'root';
 const GH = 'https://api.github.com';
@@ -22,9 +22,10 @@ const P_LOGO = '.gitpan/logo.bin'; // 站点 Logo
 const SESSION_MS = 30 * 24 * 3600 * 1000;
 const OFFICE_MS = 2 * 3600 * 1000; // Office 预览临时链接有效期
 const enc = new TextEncoder();
-/* ======================================================================
+
+/* ============================================================================
  * 通用工具
- * ==================================================================== */
+ * ========================================================================== */
 class HttpError extends Error {
   constructor(status, message, headers) {
     super(message);
@@ -69,9 +70,10 @@ function mimeOf(name, download) {
   if (TEXT_EXT.has(ext)) return 'text/plain; charset=utf-8'; // 包括 html：只当文本显示，避免脚本执行
   return MIME[ext] || 'application/octet-stream';
 }
-/* ======================================================================
+
+/* ============================================================================
  * 登录会话（HMAC 签名 Cookie，无需存储）
- * ==================================================================== */
+ * ========================================================================== */
 async function hmac(secret, msg) {
   const key = await crypto.subtle.importKey('raw', enc.encode(secret), { name: 'HMAC', hash: 'SHA-256' }, false, ['sign']);
   const sig = await crypto.subtle.sign('HMAC', key, enc.encode(msg));
@@ -108,7 +110,8 @@ async function login(request, env, url) {
   const token = exp + '.' + (await hmac(env.PASSWORD, 'gitpan-session:' + exp));
   return json({ ok: true }, 200, { 'Set-Cookie': cookieStr(token, SESSION_MS / 1000, url) });
 }
-/* ======================================================================
+
+/* ============================================================================
  * GitHub 存储层（Git Data API）
  *
  * 仓库结构：
@@ -119,7 +122,7 @@ async function login(request, env, url) {
  *   .gitpan/blobs/<文件ID>/00000  文件分片（每片 ≤ 20MB）
  *
  * 分片通过 Git blob 接口并发上传（互不冲突），全部完成后用一次提交写入。
- * ==================================================================== */
+ * ========================================================================== */
 /** 仓库全名 NAME/REPO（容错：REPO 误填成“用户名/仓库名”时也能正常工作） */
 function repoSlug(env) {
   const name = String(env.NAME || '').trim();
@@ -332,10 +335,11 @@ async function blobShaMap(env, head, ids) {
   }
   return m;
 }
-/* ======================================================================
+
+/* ============================================================================
  * 索引操作
  * index.items[id] = { id, p: 父级ID, n: 名称, t: 'f'|'d', s: 大小, m: 修改时间, c: 分片数, k: 分片大小 }
- * ==================================================================== */
+ * ========================================================================== */
 const childMap = (ix) => {
   const m = new Map();
   for (const it of Object.values(ix.items)) {
@@ -406,9 +410,10 @@ function ensureDirs(ix, parent, names) {
 const body = async (R) => {
   try { return await R.request.json(); } catch (_) { throw new HttpError(400, '请求格式错误'); }
 };
-/* ======================================================================
+
+/* ============================================================================
  * 文件流式读取 / ZIP
- * ==================================================================== */
+ * ========================================================================== */
 async function fetchChunk(env, branch, id, i) {
   for (let a = 0; a < 3; a++) {
     const res = await fetch(repoUrl(env, '/contents/' + chunkPath(id, i) + '?ref=' + encodeURIComponent(branch)), {
@@ -572,9 +577,10 @@ function genToStream(gen) {
     cancel() { return gen.return(); },
   });
 }
-/* ======================================================================
+
+/* ============================================================================
  * API 处理函数
- * ==================================================================== */
+ * ========================================================================== */
 async function apiList(R) {
   const dir = R.url.searchParams.get('dir') || ROOT;
   const { index } = await snapshot(R.env);
@@ -673,11 +679,35 @@ async function apiCopy(R) {
   });
   return json({ ok: true, count: n });
 }
+/**
+ * 找出会被“本次删除”影响的分享（必须在索引条目真正删除之前调用）。
+ * 分享的某个根，自己或任一祖先在删除集合里，即视为被删除。
+ * 返回 [{ s: 分享记录, hit: 被删除的根, remain: 保留的根, all: 删除后分享是否已无任何有效内容 }]
+ */
+function sharesHit(ix, delIds, shares) {
+  const out = [];
+  for (const s of Object.values((shares && shares.items) || {})) {
+    const roots = s.items || [];
+    const hit = roots.filter((id) => delIds.some((d) => isUnder(ix, id, d)));
+    if (!hit.length) continue;
+    const remain = roots.filter((id) => !hit.includes(id));
+    out.push({ s, hit, remain, all: !remain.some((id) => ix.items[id]) });
+  }
+  return out;
+}
 async function apiDelete(R) {
   const b = await body(R);
   const ids = uniqIds(b.ids);
-  await mutate(R.env, '删除 ' + ids.length + ' 个项目', (tx) => {
+  const info = await mutate(R.env, '删除 ' + ids.length + ' 个项目', async (tx) => {
     const ix = tx.index;
+    // 先同步清理分享记录（与文件删除在同一次提交内完成）
+    const shares = await tx.getShares();
+    const hits = sharesHit(ix, ids, shares);
+    for (const h of hits) {
+      if (h.all) delete shares.items[h.s.id]; // 所有内容都被删除：整条分享删除
+      else h.s.items = h.remain; // 只删除了其中一部分：仅移除被删除的部分
+    }
+    if (hits.length) tx.setShares(shares);
     const cm = childMap(ix);
     const kill = (id) => {
       const e = ix.items[id];
@@ -687,8 +717,9 @@ async function apiDelete(R) {
       delete ix.items[id];
     };
     ids.forEach(kill);
+    return { shares: hits.length };
   });
-  return json({ ok: true });
+  return json({ ok: true, shares: info.shares });
 }
 async function apiDirs(R) {
   const b = await body(R);
@@ -910,6 +941,15 @@ async function apiShareDelete(R) {
   });
   return json({ ok: true });
 }
+/** 删除文件前检测：所选项目是否处于分享中（只读，不修改任何数据） */
+async function apiShareCheck(R) {
+  const b = await body(R);
+  const ids = uniqIds(b.ids);
+  const { head, index } = await snapshot(R.env);
+  const shares = await loadShares(R.env, head);
+  const hits = sharesHit(index, ids, shares).map((h) => ({ id: h.s.id, title: h.s.title, all: h.all }));
+  return json({ hits });
+}
 /* ---------- 分享（公开访问） ---------- */
 const inShare = (ix, s, id) => s.items.some((r) => isUnder(ix, id, r));
 async function openShare(R, sid, need = true) {
@@ -1075,9 +1115,10 @@ async function getLogo(env) {
     },
   });
 }
-/* ======================================================================
+
+/* ============================================================================
  * 路由
- * ==================================================================== */
+ * ========================================================================== */
 const ROUTES = {
   'GET list': apiList,
   'GET search': apiSearch,
@@ -1096,6 +1137,7 @@ const ROUTES = {
   'POST share/create': apiShareCreate,
   'GET share/list': apiShareList,
   'POST share/delete': apiShareDelete,
+  'POST share/check': apiShareCheck,
   'GET config': apiConfigGet,
   'PUT config': apiConfigPut,
   'PUT logo': apiLogoPut,
@@ -1174,10 +1216,11 @@ export default {
     }
   },
 };
-/* ======================================================================
+
+/* ============================================================================
  * 前端页面（单页应用，内嵌于 Worker）
  * 注意：下面是 String.raw 模板字符串，前端代码中不要出现反引号和 ${ 。
- * ==================================================================== */
+ * ========================================================================== */
 const PAGE = String.raw`<!DOCTYPE html>
 <html lang="zh-CN">
 <head>
@@ -1300,7 +1343,7 @@ button{cursor:pointer;border:0;background:none}
 .fg{position:absolute;right:0;bottom:0;display:flex;flex-direction:column;align-items:flex-end;transition:opacity .25s,visibility 0s}
 .fg.hide{opacity:0;visibility:hidden;pointer-events:none;transition:opacity .25s,visibility 0s .3s}
 .fab{position:relative;width:48px;height:48px;border-radius:50%;flex:none;display:flex;align-items:center;justify-content:center;background:var(--card);color:var(--acc);box-shadow:0 4px 14px rgba(20,30,60,.18),0 0 0 1px var(--line);margin-top:12px;
- transition:transform .38s var(--ease) calc(var(--d,0)*38ms),opacity .3s calc(var(--d,0)*38ms),height .3s var(--ease),margin .3s var(--ease),background .2s,color .2s,box-shadow .2s}
+  transition:transform .38s var(--ease) calc(var(--d,0)*38ms),opacity .3s calc(var(--d,0)*38ms),height .3s var(--ease),margin .3s var(--ease),background .2s,color .2s,box-shadow .2s}
 .fab:hover{background:var(--acc);color:#fff;box-shadow:0 6px 18px rgba(59,130,246,.45)}
 .fab:active{transform:scale(.92)}
 .fab.pri{background:var(--acc);color:#fff}.fab.pri:hover{filter:brightness(1.08)}
@@ -1312,7 +1355,7 @@ button{cursor:pointer;border:0;background:none}
 .fab:focus-visible::after{opacity:1;transform:translate(0,-50%)}
 /* 上传任务框 */
 .ub{position:fixed;top:72px;right:16px;width:min(400px,calc(100vw - 24px));background:var(--card);border-radius:16px;box-shadow:var(--shadow2);border:1px solid var(--line);z-index:70;overflow:hidden;
- transform:translateX(24px);opacity:0;visibility:hidden;transition:transform .4s var(--ease),opacity .3s,visibility 0s .4s}
+  transform:translateX(24px);opacity:0;visibility:hidden;transition:transform .4s var(--ease),opacity .3s,visibility 0s .4s}
 .ub.show{transform:none;opacity:1;visibility:visible;transition:transform .4s var(--ease),opacity .3s}
 .ubh{display:flex;align-items:center;gap:8px;padding:10px 8px 10px 16px;border-bottom:1px solid var(--line)}
 .ubt{flex:1;font-weight:600;min-width:0;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;display:flex;align-items:center;gap:8px}
@@ -1339,6 +1382,7 @@ button{cursor:pointer;border:0;background:none}
 .mask.show .dlg{transform:none}
 .dh{padding:20px 22px 6px;font-size:17px;font-weight:700}
 .db{padding:10px 22px;overflow:auto;color:var(--text)}.db p{color:var(--sub);line-height:1.6;word-break:break-all}
+.db p.warn{color:var(--danger);font-weight:700;margin-top:10px}
 .df{display:flex;justify-content:flex-end;gap:10px;padding:12px 22px 20px}
 .fld{margin-bottom:14px}
 .fld>.fl{display:block;font-size:13px;color:var(--sub);margin-bottom:6px;font-weight:500}
@@ -1416,18 +1460,18 @@ select.inp{width:auto;min-width:140px;padding:0 10px}
 .drop.show div{transform:none}.drop .ic{width:44px;height:44px}
 /* 手机端 */
 @media (max-width:640px){
- .hin{height:58px}.bt{font-size:17px}
- .hd,.row{grid-template-columns:44px minmax(0,1fr)}
- .hd{padding-left:12px}.row{padding:9px 12px 9px 12px}.sz,.tm{display:none}.sub{display:block}
- .hd .hc{display:none}
- .tb{padding:12px 14px 8px}
- .sbox input{width:0;padding:0;opacity:0}.sbox.open input{width:140px;padding-right:12px;opacity:1}
- .sbox{border-color:transparent;background:none}.sbox.open{background:var(--card);border-color:var(--line)}
- .brand .bt{max-width:34vw}
- .ub{top:64px;right:12px}
- .pv{border-radius:14px}.mask.pvm{padding:0}.pv{height:100%;border-radius:0}
- .nav{width:38px;height:38px;margin-top:-19px}.nav.l{left:8px}.nav.r{right:8px}
- .sc{padding:4px 16px}.fab{width:46px;height:46px}.fabs{width:46px}
+  .hin{height:58px}.bt{font-size:17px}
+  .hd,.row{grid-template-columns:44px minmax(0,1fr)}
+  .hd{padding-left:12px}.row{padding:9px 12px 9px 12px}.sz,.tm{display:none}.sub{display:block}
+  .hd .hc{display:none}
+  .tb{padding:12px 14px 8px}
+  .sbox input{width:0;padding:0;opacity:0}.sbox.open input{width:140px;padding-right:12px;opacity:1}
+  .sbox{border-color:transparent;background:none}.sbox.open{background:var(--card);border-color:var(--line)}
+  .brand .bt{max-width:34vw}
+  .ub{top:64px;right:12px}
+  .pv{border-radius:14px}.mask.pvm{padding:0}.pv{height:100%;border-radius:0}
+  .nav{width:38px;height:38px;margin-top:-19px}.nav.l{left:8px}.nav.r{right:8px}
+  .sc{padding:4px 16px}.fab{width:46px;height:46px}.fabs{width:46px}
 }
 @media (prefers-reduced-motion:reduce){*,*::before,*::after{animation-duration:.01ms!important;animation-delay:0s!important;transition-duration:.01ms!important;transition-delay:0s!important}}
 </style>
@@ -1436,13 +1480,13 @@ select.inp{width:auto;min-width:140px;padding:0 10px}
 <div id="topbar"></div>
 <div id="app"></div>
 <div id="toasts"></div>
-<div id="version">版本0.1.0b</div>
+<div id="version">版本0.1.0</div>
 <script>
 (function () {
 'use strict';
 /* ================= 基础工具 ================= */
 var CHUNK = 20 * 1024 * 1024;
-var VER = '0.1.0b';
+var VER = '0.1.0';
 var $ = function (s, r) { return (r || document).querySelector(s); };
 function ls(k, v) { try { if (v === undefined) return localStorage.getItem(k); localStorage.setItem(k, v); } catch (e) {} return null; }
 function sleep(ms) { return new Promise(function (r) { setTimeout(r, ms); }); }
@@ -1886,7 +1930,7 @@ function renderList(anim) {
     inp.checked = S.sel.has(it.id);
     inp.onchange = function () { if (inp.checked) S.sel.add(it.id); else S.sel.delete(it.id); syncSel(); };
     var cb = el('label', { class: 'cb', onclick: function (e) { e.stopPropagation(); } }, inp, el('span', { class: 'bx' }, icon('check')));
-    var sub = S.mode === 'search' ? it.pp : ((it.t === 'd' ? '' : fmtSize(it.s) + '  ·  ') + fmtTime(it.m));
+    var sub = S.mode === 'search' ? it.pp : ((it.t === 'd' ? '' : fmtSize(it.s) + ' · ') + fmtTime(it.m));
     var row = el('div', { class: 'row', style: '--i:' + Math.min(i, 14), onclick: function () { openItem(it); } }, cb,
       el('div', { class: 'nm' }, el('span', { class: 'fi t-' + typ }, icon(ICO[typ])),
         el('div', { class: 'nt' }, el('div', { class: 'n', text: it.n, title: it.n }), el('div', { class: 'sub', text: sub }), S.mode === 'search' ? el('div', { class: 'pp', text: it.pp }) : null)),
@@ -1941,12 +1985,31 @@ function doDownload(items) {
   else { download(zipURL(items.map(function (x) { return x.id; }).join(','))); toast('已开始打包下载，请留意浏览器下载列表', 'ok', 3200); }
 }
 function opDownload() { doDownload(selItems()); }
+/* 删除前检测所选项目是否处于分享中；失败时返回空数组，不影响正常删除 */
+async function shareHits(ids) {
+  try {
+    var c = await api('share/check', { json: { ids: ids } });
+    return (c && c.hits) || [];
+  } catch (e) { return []; }
+}
 async function opDelete() {
   var items = selItems(); if (!items.length) return;
+  var ids = items.map(function (x) { return x.id; });
   var name = items.length === 1 ? '“' + items[0].n + '”' : '这 ' + items.length + ' 个项目';
-  var ok = await confirmBox('确认删除', '将永久删除' + name + '（文件夹会连同里面的所有内容一起删除），此操作无法撤销。', '删除', true);
+  var hits = await shareHits(ids);
+  if (!S.ready) return; // 检测期间登录已过期
+  var body = el('div', null, el('p', { text: '将永久删除' + name + '（文件夹会连同里面的所有内容一起删除），此操作无法撤销。' }));
+  if (hits.length) {
+    var names = hits.slice(0, 3).map(function (h) { return '「' + h.title + '」'; }).join('、') + (hits.length > 3 ? ' 等 ' + hits.length + ' 个分享' : '');
+    body.appendChild(el('p', { class: 'warn', text: '所选内容正在分享中（' + names + '），删除后对应的分享将一并失效，并同步从“我的分享”中删除记录。' }));
+  }
+  var ok = await dialog({ title: '确认删除', body: body, ok: '删除', danger: true });
   if (!ok) return;
-  try { await run('正在删除…', function () { return api('delete', { json: { ids: items.map(function (x) { return x.id; }) } }); }); toast('已删除', 'ok'); reload(); } catch (e) {}
+  try {
+    await run('正在删除…', function () { return api('delete', { json: { ids: ids } }); });
+    toast(hits.length ? '已删除，对应的分享记录已同步移除' : '已删除', 'ok');
+    reload();
+  } catch (e) {}
 }
 /* ================= 分享 ================= */
 function shareLink(id) { return location.origin + '/s/' + id; }
@@ -2050,7 +2113,7 @@ async function openShares() {
       el('div', { class: 'shm' },
         el('div', { class: 'sht' }, el('span', { class: 'n', text: s.title, title: s.title }), el('span', { class: 'tag ' + (s.expired ? 'bad' : 'ok'), text: s.expired ? '已过期' : '有效' })),
         el('div', { class: 'shs', text: '包含：' + names }),
-        el('div', { class: 'shs', text: '创建于 ' + fmtTime(s.created) + '  ·  ' + (s.exp ? '有效期至 ' + fmtTime(s.exp) : '永久有效') + '  ·  ' + (s.code ? '提取码：' + s.code : '无提取码') }),
+        el('div', { class: 'shs', text: '创建于 ' + fmtTime(s.created) + ' · ' + (s.exp ? '有效期至 ' + fmtTime(s.exp) : '永久有效') + ' · ' + (s.code ? '提取码：' + s.code : '无提取码') }),
         el('a', { class: 'shl', href: link, target: '_blank', rel: 'noopener', text: link })),
       el('div', { class: 'sha' },
         el('button', { class: 'ib', title: s.code ? '复制链接和提取码' : '复制链接', 'aria-label': '复制', onclick: function () { copyText(s.code ? shareText(s) : link); } }, icon('copy')),
@@ -2118,7 +2181,7 @@ function startShare() {
   UI.brand = el('div', { class: 'brand', style: 'cursor:default' }, UI.logo, UI.title);
   var hdr = el('header', { class: 'hdr' }, el('div', { class: 'hin' }, UI.brand, el('div', { class: 'hr' }, UI.themeBtn)));
   var info = el('div', { class: 'shinfo' }, el('div', { class: 'shit', text: S.share.title }),
-    el('div', { class: 'shis', text: '分享于 ' + fmtTime(S.share.created) + '  ·  ' + (S.share.exp ? '有效期至 ' + fmtTime(S.share.exp) : '永久有效') }));
+    el('div', { class: 'shis', text: '分享于 ' + fmtTime(S.share.created) + ' · ' + (S.share.exp ? '有效期至 ' + fmtTime(S.share.exp) : '永久有效') }));
   UI.crumb = el('nav', { class: 'crumb' });
   var card = buildCard();
   var main = el('div', { id: 'main' }, hdr, el('div', { class: 'wrap' }, info, UI.crumb, card), el('div', { class: 'foot' }));
@@ -2185,7 +2248,7 @@ function paintTask(t) {
     if (t.finishing) txt = '正在写入仓库… · 共 ' + fmtSize(t.size);
     else {
       var left = t.speed > 0 ? (t.size - t.loaded) / t.speed : NaN;
-      txt = '已上传 ' + fmtSize(t.loaded) + ' / ' + fmtSize(t.size) + '（' + pct.toFixed(0) + '%）  ·  ' + (t.speed > 0 ? fmtSize(t.speed) + '/s' : '准备中') + '  ·  剩余 ' + fmtEta(left);
+      txt = '已上传 ' + fmtSize(t.loaded) + ' / ' + fmtSize(t.size) + '（' + pct.toFixed(0) + '%） · ' + (t.speed > 0 ? fmtSize(t.speed) + '/s' : '准备中') + ' · 剩余 ' + fmtEta(left);
     }
   } else if (t.status === 'ok') txt = '已完成 · ' + fmtSize(t.size) + ' / ' + fmtSize(t.size);
   else if (t.status === 'err') txt = '失败：' + t.err + '（已上传 ' + fmtSize(t.loaded) + ' / ' + fmtSize(t.size) + '）';
@@ -2411,7 +2474,7 @@ function openPreview(item) {
   m.onclose = function () { document.removeEventListener('keydown', onKey); body.innerHTML = ''; };
   function show(i) {
     idx = i; var it = list[i], my = ++seq, typ = ftype(it.n);
-    title.textContent = ''; title.appendChild(document.createTextNode(it.n)); title.appendChild(el('small', { text: fmtSize(it.s) + (list.length > 1 ? '  ·  ' + (i + 1) + ' / ' + list.length : '') }));
+    title.textContent = ''; title.appendChild(document.createTextNode(it.n)); title.appendChild(el('small', { text: fmtSize(it.s) + (list.length > 1 ? ' · ' + (i + 1) + ' / ' + list.length : '') }));
     dlBtn.onclick = function () { download(fileURL(it.id, true)); };
     body.innerHTML = '';
     var wrap = el('div', { class: 'pvc' }), spin = el('div', { class: 'pvs' }, el('div', { class: 'spin' }));
@@ -2564,3 +2627,4 @@ function cropLogo(file) {
 </script>
 </body>
 </html>`;
+````
