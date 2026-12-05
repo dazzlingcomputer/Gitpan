@@ -2627,4 +2627,3 @@ function cropLogo(file) {
 </script>
 </body>
 </html>`;
-````
