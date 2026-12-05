@@ -1,5 +1,5 @@
 /*!
- * Gitpan 0.0.1b
+ * Gitpan 0.1.0b
  * 以 GitHub 私有仓库作为存储的网盘，运行在 Cloudflare Workers 上。
  *
  * 环境变量：
@@ -11,21 +11,20 @@
  *
  * 本文件是完整的单文件 Worker（后端 + 前端页面），可直接粘贴到 Cloudflare 控制台部署。
  */
-
-const VERSION = '0.0.1b';
+const VERSION = '0.1.0b';
 const CHUNK = 20 * 1024 * 1024; // 分片大小：20MB
 const ROOT = 'root';
 const GH = 'https://api.github.com';
 const P_INDEX = '.gitpan/index.json'; // 文件索引（不在文件列表中显示）
 const P_CONFIG = '.gitpan/config.json'; // 站点配置（不在文件列表中显示）
+const P_SHARES = '.gitpan/shares.json'; // 分享记录（不在文件列表中显示）
 const P_LOGO = '.gitpan/logo.bin'; // 站点 Logo
 const SESSION_MS = 30 * 24 * 3600 * 1000;
+const OFFICE_MS = 2 * 3600 * 1000; // Office 预览临时链接有效期
 const enc = new TextEncoder();
-
 /* ======================================================================
  * 通用工具
  * ==================================================================== */
-
 class HttpError extends Error {
   constructor(status, message, headers) {
     super(message);
@@ -33,7 +32,6 @@ class HttpError extends Error {
     this.headers = headers;
   }
 }
-
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 const pad = (i) => String(i).padStart(5, '0');
 const chunkPath = (id, i) => '.gitpan/blobs/' + id + '/' + pad(i);
@@ -45,19 +43,23 @@ const json = (data, status = 200, headers = {}) =>
 const rfc5987 = (s) => encodeURIComponent(s).replace(/['()*]/g, (c) => '%' + c.charCodeAt(0).toString(16).toUpperCase());
 const newId = () => [...crypto.getRandomValues(new Uint8Array(8))].map((b) => b.toString(16).padStart(2, '0')).join('');
 const validId = (s) => typeof s === 'string' && /^[0-9a-f]{16}$/.test(s);
-
 function cleanName(n) {
   n = String(n == null ? '' : n).replace(/[\u0000-\u001f]/g, '').trim();
   if (!n || n === '.' || n === '..' || /[\/\\]/.test(n) || n.length > 255) throw new HttpError(400, '名称无效：不能为空，且不能包含 / 或 \\');
   return n;
 }
-
 const MIME = {
   png: 'image/png', jpg: 'image/jpeg', jpeg: 'image/jpeg', gif: 'image/gif', webp: 'image/webp', bmp: 'image/bmp',
   svg: 'image/svg+xml', ico: 'image/x-icon', avif: 'image/avif',
   mp4: 'video/mp4', m4v: 'video/mp4', webm: 'video/webm', ogv: 'video/ogg', mov: 'video/quicktime',
   mp3: 'audio/mpeg', wav: 'audio/wav', ogg: 'audio/ogg', m4a: 'audio/mp4', flac: 'audio/flac', aac: 'audio/aac', opus: 'audio/ogg',
   pdf: 'application/pdf',
+  doc: 'application/msword',
+  docx: 'application/vnd.openxmlformats-officedocument.wordprocessingml.document',
+  xls: 'application/vnd.ms-excel',
+  xlsx: 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet',
+  ppt: 'application/vnd.ms-powerpoint',
+  pptx: 'application/vnd.openxmlformats-officedocument.presentationml.presentation',
 };
 const TEXT_EXT = new Set(('txt md markdown log csv tsv ini conf cfg bat rtf js mjs cjs ts tsx jsx css scss html htm xml json yml yaml toml ' +
   'py java c cpp h hpp go rs php rb sh sql vue lua kt swift').split(' '));
@@ -67,11 +69,9 @@ function mimeOf(name, download) {
   if (TEXT_EXT.has(ext)) return 'text/plain; charset=utf-8'; // 包括 html：只当文本显示，避免脚本执行
   return MIME[ext] || 'application/octet-stream';
 }
-
 /* ======================================================================
  * 登录会话（HMAC 签名 Cookie，无需存储）
  * ==================================================================== */
-
 async function hmac(secret, msg) {
   const key = await crypto.subtle.importKey('raw', enc.encode(secret), { name: 'HMAC', hash: 'SHA-256' }, false, ['sign']);
   const sig = await crypto.subtle.sign('HMAC', key, enc.encode(msg));
@@ -87,8 +87,8 @@ function getCookie(request, name) {
   const part = (request.headers.get('Cookie') || '').split(';').map((s) => s.trim()).find((s) => s.startsWith(name + '='));
   return part ? part.slice(name.length + 1) : '';
 }
-function cookieStr(value, maxAge, url) {
-  return 'gp_session=' + value + '; Path=/; Max-Age=' + maxAge + '; HttpOnly; SameSite=Lax' + (url.protocol === 'https:' ? '; Secure' : '');
+function cookieStr(value, maxAge, url, name) {
+  return (name || 'gp_session') + '=' + value + '; Path=/; Max-Age=' + maxAge + '; HttpOnly; SameSite=Lax' + (url.protocol === 'https:' ? '; Secure' : '');
 }
 async function isAuthed(request, env) {
   const c = getCookie(request, 'gp_session');
@@ -108,19 +108,18 @@ async function login(request, env, url) {
   const token = exp + '.' + (await hmac(env.PASSWORD, 'gitpan-session:' + exp));
   return json({ ok: true }, 200, { 'Set-Cookie': cookieStr(token, SESSION_MS / 1000, url) });
 }
-
 /* ======================================================================
  * GitHub 存储层（Git Data API）
  *
  * 仓库结构：
  *   .gitpan/index.json            文件/文件夹索引
  *   .gitpan/config.json           站点配置
+ *   .gitpan/shares.json           分享记录
  *   .gitpan/logo.bin              站点 Logo
  *   .gitpan/blobs/<文件ID>/00000  文件分片（每片 ≤ 20MB）
  *
  * 分片通过 Git blob 接口并发上传（互不冲突），全部完成后用一次提交写入。
  * ==================================================================== */
-
 /** 仓库全名 NAME/REPO（容错：REPO 误填成“用户名/仓库名”时也能正常工作） */
 function repoSlug(env) {
   const name = String(env.NAME || '').trim();
@@ -136,7 +135,6 @@ const ghHeaders = (env, extra) => ({
   'X-GitHub-Api-Version': '2022-11-28',
   ...extra,
 });
-
 function ghError(res, data) {
   const msg = (data && data.message) || res.statusText || '';
   if (res.status === 401) return new HttpError(502, 'TOKEN 无效或已过期，请重新生成 GitHub Token');
@@ -157,7 +155,6 @@ async function ghJson(env, method, p, body) {
   if (!res.ok) throw ghError(res, data);
   return data;
 }
-
 /** 诊断“找不到仓库(404)”的真实原因，给出可操作的提示 */
 async function diagnose(env, res) {
   const slug = repoSlug(env);
@@ -178,7 +175,6 @@ async function diagnose(env, res) {
   }
   return ghError(res, await res.json().catch(() => ({})));
 }
-
 let _repo = null;
 async function getRepoInfo(env) {
   const slug = repoSlug(env);
@@ -195,14 +191,12 @@ async function getBranch(env) {
   const info = await getRepoInfo(env);
   return String(env.BRANCH || '').trim() || info.branch;
 }
-
 const treeCache = new Map(); // commit sha -> tree sha
 const fileCache = new Map(); // commit:path -> text|null
 const remember = (map, k, v, max) => {
   map.set(k, v);
   if (map.size > max) map.delete(map.keys().next().value);
 };
-
 async function getHead(env) {
   const branch = await getBranch(env);
   let res = await gh(env, 'GET', '/git/ref/heads/' + encodeURI(branch));
@@ -226,7 +220,6 @@ async function getHead(env) {
   }
   return { branch, commit, tree };
 }
-
 const RAW = { Accept: 'application/vnd.github.raw+json' };
 /**
  * 读取某个提交里的文件。Contents API 偶尔会在刚提交后短暂返回 404（复制延迟），
@@ -262,11 +255,15 @@ async function readText(env, head, path) {
   remember(fileCache, key, text, 30);
   return text;
 }
-
 const emptyIndex = () => ({ v: 1, items: {} });
 async function loadIndex(env, head) {
   const t = await readText(env, head, P_INDEX);
   return t ? JSON.parse(t) : emptyIndex();
+}
+const emptyShares = () => ({ v: 1, items: {} });
+async function loadShares(env, head) {
+  const t = await readText(env, head, P_SHARES);
+  return t ? JSON.parse(t) : emptyShares();
 }
 async function getConfig(env, head) {
   const t = await readText(env, head, P_CONFIG);
@@ -276,29 +273,39 @@ async function snapshot(env) {
   const head = await getHead(env);
   return { head, index: await loadIndex(env, head) };
 }
-
 /**
  * 事务式修改：读取最新索引 → fn 修改 → 创建 tree / commit → 更新分支。
  * 分支被他人更新（非快进）时自动重试，重试只重复轻量步骤，不重传分片。
+ * tx.skipIndex = true 表示本次不修改文件索引（例如只修改分享记录）。
  */
 async function mutate(env, message, fn) {
   for (let attempt = 0; attempt < 6; attempt++) {
     const head = await getHead(env);
-    const tx = { head, index: await loadIndex(env, head), tree: [], cfgText: null };
+    const tx = { head, index: await loadIndex(env, head), tree: [], cfgText: null, sharesText: null, skipIndex: false };
     tx.setConfig = (cfg) => {
       tx.cfgText = JSON.stringify(cfg);
       tx.tree.push({ path: P_CONFIG, mode: '100644', type: 'blob', content: tx.cfgText });
     };
+    tx.getShares = () => loadShares(env, head);
+    tx.setShares = (sh) => { tx.sharesText = JSON.stringify(sh); };
     const result = await fn(tx);
-    const indexText = JSON.stringify(tx.index);
-    tx.tree.push({ path: P_INDEX, mode: '100644', type: 'blob', content: indexText });
+    let indexText = null;
+    if (!tx.skipIndex) {
+      indexText = JSON.stringify(tx.index);
+      tx.tree.push({ path: P_INDEX, mode: '100644', type: 'blob', content: indexText });
+    }
+    if (tx.sharesText) tx.tree.push({ path: P_SHARES, mode: '100644', type: 'blob', content: tx.sharesText });
     const tree = await ghJson(env, 'POST', '/git/trees', { base_tree: head.tree, tree: tx.tree });
     const commit = await ghJson(env, 'POST', '/git/commits', { message: message.slice(0, 120), tree: tree.sha, parents: [head.commit] });
     const upd = await gh(env, 'PATCH', '/git/refs/heads/' + encodeURI(head.branch), { sha: commit.sha, force: false });
     if (upd.ok) {
       await upd.body?.cancel();
       remember(treeCache, commit.sha, tree.sha, 50);
-      remember(fileCache, commit.sha + ':' + P_INDEX, indexText, 30);
+      const oldIdx = head.commit + ':' + P_INDEX, oldSh = head.commit + ':' + P_SHARES;
+      if (indexText != null) remember(fileCache, commit.sha + ':' + P_INDEX, indexText, 30);
+      else if (fileCache.has(oldIdx)) remember(fileCache, commit.sha + ':' + P_INDEX, fileCache.get(oldIdx), 30);
+      if (tx.sharesText) remember(fileCache, commit.sha + ':' + P_SHARES, tx.sharesText, 30);
+      else if (fileCache.has(oldSh)) remember(fileCache, commit.sha + ':' + P_SHARES, fileCache.get(oldSh), 30);
       if (tx.cfgText) remember(fileCache, commit.sha + ':' + P_CONFIG, tx.cfgText, 30);
       return result;
     }
@@ -311,7 +318,6 @@ async function mutate(env, message, fn) {
   }
   throw new HttpError(409, '仓库正忙，请稍后重试');
 }
-
 /** 取得若干文件的分片 blob sha（用于复制：新路径直接引用同一个 blob，无需重传） */
 async function blobShaMap(env, head, ids) {
   const m = new Map();
@@ -326,12 +332,10 @@ async function blobShaMap(env, head, ids) {
   }
   return m;
 }
-
 /* ======================================================================
  * 索引操作
  * index.items[id] = { id, p: 父级ID, n: 名称, t: 'f'|'d', s: 大小, m: 修改时间, c: 分片数, k: 分片大小 }
  * ==================================================================== */
-
 const childMap = (ix) => {
   const m = new Map();
   for (const it of Object.values(ix.items)) {
@@ -402,11 +406,9 @@ function ensureDirs(ix, parent, names) {
 const body = async (R) => {
   try { return await R.request.json(); } catch (_) { throw new HttpError(400, '请求格式错误'); }
 };
-
 /* ======================================================================
  * 文件流式读取 / ZIP
  * ==================================================================== */
-
 async function fetchChunk(env, branch, id, i) {
   for (let a = 0; a < 3; a++) {
     const res = await fetch(repoUrl(env, '/contents/' + chunkPath(id, i) + '?ref=' + encodeURIComponent(branch)), {
@@ -423,7 +425,6 @@ async function fetchChunk(env, branch, id, i) {
   }
   throw new HttpError(502, '读取分片失败');
 }
-
 /** 读取分片 i 中 [from, to]（含）范围的数据 */
 async function* chunkParts(env, branch, e, i, from, to) {
   const res = await fetchChunk(env, branch, e.id, i);
@@ -445,7 +446,6 @@ async function* chunkParts(env, branch, e, i, from, to) {
     try { await reader.cancel(); } catch (_) {}
   }
 }
-
 /** 把文件 [start,end] 字节顺序写入 writable。完整分片直接原生管道转发，几乎不占 CPU。 */
 async function pipeFile(env, e, start, end, writable) {
   try {
@@ -469,7 +469,6 @@ async function pipeFile(env, e, start, end, writable) {
     try { await writable.abort(err); } catch (_) {}
   }
 }
-
 const CRC_T = (() => {
   const t = new Uint32Array(256);
   for (let n = 0; n < 256; n++) {
@@ -496,7 +495,6 @@ class Buf {
   u64(x) { this.v.setBigUint64(this.o, BigInt(x), true); this.o += 8; return this; }
   bytes(a) { this.b.set(a, this.o); this.o += a.length; return this; }
 }
-
 /** 流式 ZIP（STORE，无压缩；支持 ZIP64，可打包超过 4GB 的文件） */
 async function* zipGen(env, branch, list) {
   const cd = [];
@@ -563,7 +561,6 @@ async function* zipGen(env, branch, list) {
     .u32(big ? 0xffffffff : cdSize).u32(big ? 0xffffffff : cdStart).u16(0);
   yield e.b;
 }
-
 function genToStream(gen) {
   return new ReadableStream({
     async pull(c) {
@@ -575,11 +572,9 @@ function genToStream(gen) {
     cancel() { return gen.return(); },
   });
 }
-
 /* ======================================================================
  * API 处理函数
  * ==================================================================== */
-
 async function apiList(R) {
   const dir = R.url.searchParams.get('dir') || ROOT;
   const { index } = await snapshot(R.env);
@@ -590,7 +585,6 @@ async function apiList(R) {
     items: children(index, dir).map(pub),
   });
 }
-
 async function apiSearch(R) {
   const q = (R.url.searchParams.get('q') || '').trim().toLowerCase();
   if (!q) return json({ items: [] });
@@ -601,7 +595,6 @@ async function apiSearch(R) {
     .map((x) => ({ ...pub(x), pp: pathOf(index, x.p).map((p) => p.n).join(' / ') || '全部文件' }));
   return json({ items });
 }
-
 async function apiMkdir(R) {
   const b = await body(R);
   const name = cleanName(b.name);
@@ -615,7 +608,6 @@ async function apiMkdir(R) {
   });
   return json({ id });
 }
-
 async function apiRename(R) {
   const b = await body(R);
   const name = cleanName(b.name);
@@ -629,7 +621,6 @@ async function apiRename(R) {
   });
   return json({ ok: true });
 }
-
 async function apiMove(R) {
   const b = await body(R);
   const ids = uniqIds(b.ids);
@@ -647,7 +638,6 @@ async function apiMove(R) {
   });
   return json({ ok: true });
 }
-
 async function apiCopy(R) {
   const b = await body(R);
   const ids = uniqIds(b.ids);
@@ -683,7 +673,6 @@ async function apiCopy(R) {
   });
   return json({ ok: true, count: n });
 }
-
 async function apiDelete(R) {
   const b = await body(R);
   const ids = uniqIds(b.ids);
@@ -701,7 +690,6 @@ async function apiDelete(R) {
   });
   return json({ ok: true });
 }
-
 async function apiDirs(R) {
   const b = await body(R);
   const parent = b.parent || ROOT;
@@ -716,7 +704,6 @@ async function apiDirs(R) {
   });
   return json({ id });
 }
-
 /** 接收一个 base64 文本分片，以流的方式转发给 GitHub 创建 blob（不在 Worker 内缓冲） */
 async function apiBlob(R) {
   const { request, env, ctx } = R;
@@ -754,7 +741,6 @@ async function apiBlob(R) {
   if (!res.ok) throw ghError(res, d);
   return json({ sha: d.sha });
 }
-
 async function apiFinish(R) {
   const b = await body(R);
   const { id, size, shas } = b;
@@ -775,15 +761,9 @@ async function apiFinish(R) {
   });
   return json(res);
 }
-
-async function apiFile(R) {
-  const { request, env, ctx, url } = R;
-  const id = url.searchParams.get('id');
-  if (!validId(id)) throw new HttpError(400, '参数错误');
-  const { index } = await snapshot(env);
-  const e = index.items[id];
-  if (!e || e.t !== 'f') throw new HttpError(404, '文件不存在');
-  const dl = url.searchParams.has('dl');
+/** 输出文件内容（支持 Range / HEAD），所有“读取文件”的入口共用 */
+async function serveFile(R, e, dl) {
+  const { request, env, ctx } = R;
   const size = e.s;
   let start = 0, end = size - 1, status = 200;
   const rg = request.headers.get('Range');
@@ -815,10 +795,15 @@ async function apiFile(R) {
   ctx.waitUntil(pipeFile(env, e, start, end, writable));
   return new Response(readable, { status, headers: h });
 }
-
-async function apiZip(R) {
-  const ids = uniqIds((R.url.searchParams.get('ids') || '').split(',').filter(Boolean));
-  const { index, head } = await snapshot(R.env);
+async function apiFile(R) {
+  const id = R.url.searchParams.get('id');
+  if (!validId(id)) throw new HttpError(400, '参数错误');
+  const { index } = await snapshot(R.env);
+  const e = index.items[id];
+  if (!e || e.t !== 'f') throw new HttpError(404, '文件不存在');
+  return serveFile(R, e, R.url.searchParams.has('dl'));
+}
+function zipResponse(R, index, head, roots, name) {
   const cm = childMap(index);
   const list = [];
   const walk = (e, prefix) => {
@@ -827,10 +812,7 @@ async function apiZip(R) {
       (cm.get(e.id) || []).forEach((c) => walk(c, prefix + e.n + '/'));
     } else list.push({ path: prefix + e.n, e, m: e.m });
   };
-  const roots = ids.map((id) => getItem(index, id));
   roots.forEach((r) => walk(r, ''));
-  const d = new Date();
-  const name = roots.length === 1 ? roots[0].n : 'gitpan-' + d.toISOString().slice(0, 10);
   return new Response(genToStream(zipGen(R.env, head.branch, list)), {
     headers: {
       'Content-Type': 'application/zip',
@@ -839,11 +821,176 @@ async function apiZip(R) {
     },
   });
 }
-
+async function apiZip(R) {
+  const ids = uniqIds((R.url.searchParams.get('ids') || '').split(',').filter(Boolean));
+  const { index, head } = await snapshot(R.env);
+  const roots = ids.map((id) => getItem(index, id));
+  const name = roots.length === 1 ? roots[0].n : 'gitpan-' + new Date().toISOString().slice(0, 10);
+  return zipResponse(R, index, head, roots, name);
+}
+/* ---------- Office 在线预览：生成带签名的临时公开链接 ---------- */
+async function officeUrl(R, e) {
+  const exp = Date.now() + OFFICE_MS;
+  const sig = await hmac(R.env.PASSWORD, 'gitpan-office:' + e.id + ':' + exp);
+  const ext = ((e.n.split('.').pop() || '').toLowerCase().replace(/[^a-z0-9]/g, '')) || 'docx';
+  return R.url.origin + '/o/' + e.id + '.' + exp + '.' + sig + '/document.' + ext;
+}
+async function apiOfficeUrl(R) {
+  const id = R.url.searchParams.get('id');
+  if (!validId(id)) throw new HttpError(400, '参数错误');
+  const { index } = await snapshot(R.env);
+  const e = index.items[id];
+  if (!e || e.t !== 'f') throw new HttpError(404, '文件不存在');
+  return json({ url: await officeUrl(R, e) });
+}
+/** 公开路径 /o/<id>.<exp>.<sig>/document.ext —— 仅供 Microsoft Office 在线服务拉取文件 */
+async function officeFile(R) {
+  const seg = R.url.pathname.split('/');
+  const [id, exp, sig] = (seg[2] || '').split('.');
+  if (!validId(id) || !(+exp > Date.now()) || !sig || !safeEq(sig, await hmac(R.env.PASSWORD, 'gitpan-office:' + id + ':' + exp)))
+    throw new HttpError(403, '链接无效或已过期');
+  const { index } = await snapshot(R.env);
+  const e = index.items[id];
+  if (!e || e.t !== 'f') throw new HttpError(404, '文件不存在');
+  return serveFile(R, e, false);
+}
+/* ---------- 分享（登录后管理） ---------- */
+const RAND_CODE = 'abcdefghjkmnpqrstuvwxyz23456789';
+async function apiShareCreate(R) {
+  const b = await body(R);
+  const ids = uniqIds(b.ids);
+  const title = String(b.title == null ? '' : b.title).replace(/[\u0000-\u001f]/g, '').trim().slice(0, 60);
+  const days = Number(b.days);
+  if (![0, 1, 7, 30].includes(days)) throw new HttpError(400, '有效期无效');
+  const code = String(b.code == null ? '' : b.code).trim();
+  if (code && !/^[A-Za-z0-9]{4,16}$/.test(code)) throw new HttpError(400, '提取码须为 4–16 位字母或数字');
+  const s = await mutate(R.env, '创建分享', async (tx) => {
+    tx.skipIndex = true;
+    const roots = ids.map((id) => getItem(tx.index, id));
+    const shares = await tx.getShares();
+    const now = Date.now();
+    const id = newId();
+    const item = {
+      id,
+      title: title || (roots.length === 1 ? roots[0].n : roots[0].n + ' 等 ' + roots.length + ' 项'),
+      items: ids,
+      code,
+      created: now,
+      exp: days ? now + days * 86400000 : 0,
+    };
+    shares.items[id] = item;
+    tx.setShares(shares);
+    return item;
+  });
+  return json({ id: s.id, title: s.title, code: s.code, exp: s.exp, created: s.created });
+}
+async function apiShareList(R) {
+  const { head, index } = await snapshot(R.env);
+  const shares = await loadShares(R.env, head);
+  const now = Date.now();
+  const items = Object.values(shares.items)
+    .sort((a, b) => b.created - a.created)
+    .map((s) => {
+      const alive = s.items.map((id) => index.items[id]).filter(Boolean);
+      return {
+        id: s.id, title: s.title, code: s.code || '', created: s.created, exp: s.exp || 0,
+        expired: !!(s.exp && s.exp < now), names: alive.slice(0, 3).map((x) => x.n), count: alive.length,
+      };
+    });
+  return json({ items });
+}
+async function apiShareDelete(R) {
+  const b = await body(R);
+  const ids = uniqIds(b.ids);
+  await mutate(R.env, '删除分享', async (tx) => {
+    tx.skipIndex = true;
+    const shares = await tx.getShares();
+    for (const id of ids) delete shares.items[id];
+    tx.setShares(shares);
+  });
+  return json({ ok: true });
+}
+/* ---------- 分享（公开访问） ---------- */
+const inShare = (ix, s, id) => s.items.some((r) => isUnder(ix, id, r));
+async function openShare(R, sid, need = true) {
+  if (!validId(sid)) throw new HttpError(404, '分享不存在或已被取消');
+  const head = await getHead(R.env);
+  const [shares, index] = await Promise.all([loadShares(R.env, head), loadIndex(R.env, head)]);
+  const s = shares.items[sid];
+  if (!s) throw new HttpError(404, '分享不存在或已被取消');
+  if (s.exp && s.exp < Date.now()) throw new HttpError(410, '分享已过期');
+  let ok = !s.code;
+  if (!ok) {
+    const [exp, sig] = getCookie(R.request, 'gp_s_' + sid).split('.');
+    ok = +exp > Date.now() && !!sig && safeEq(sig, await hmac(R.env.PASSWORD, 'gitpan-share:' + sid + ':' + s.code + ':' + exp));
+  }
+  if (need && !ok) throw new HttpError(403, '需要提取码');
+  return { s, index, head, ok };
+}
+async function sInfo(R) {
+  const c = await openShare(R, R.url.searchParams.get('s'), false);
+  return json({ title: c.s.title, created: c.s.created, exp: c.s.exp || 0, needCode: !!c.s.code, ok: c.ok });
+}
+async function sVerify(R) {
+  const b = await body(R);
+  const c = await openShare(R, b.s, false);
+  const headers = {};
+  if (c.s.code) {
+    const good = safeEq(await hmac('gitpan-cmp', String(b.code || '').trim()), await hmac('gitpan-cmp', c.s.code));
+    if (!good) {
+      await sleep(700);
+      throw new HttpError(403, '提取码错误');
+    }
+    const exp = Math.min(Date.now() + 7 * 86400000, c.s.exp || Infinity);
+    const maxAge = Math.max(1, Math.floor((exp - Date.now()) / 1000));
+    const token = exp + '.' + (await hmac(R.env.PASSWORD, 'gitpan-share:' + c.s.id + ':' + c.s.code + ':' + exp));
+    headers['Set-Cookie'] = cookieStr(token, maxAge, R.url, 'gp_s_' + c.s.id);
+  }
+  return json({ ok: true }, 200, headers);
+}
+async function sList(R) {
+  const c = await openShare(R, R.url.searchParams.get('s'));
+  const dir = R.url.searchParams.get('dir') || ROOT;
+  const ix = c.index, s = c.s;
+  if (dir === ROOT)
+    return json({ dir: { id: ROOT, name: '' }, path: [], items: s.items.map((id) => ix.items[id]).filter(Boolean).map(pub) });
+  if (!validId(dir) || !ix.items[dir] || ix.items[dir].t !== 'd' || !inShare(ix, s, dir)) throw new HttpError(404, '文件夹不存在');
+  let path = pathOf(ix, dir);
+  const k = path.findIndex((p) => s.items.includes(p.id));
+  if (k > 0) path = path.slice(k);
+  return json({ dir: { id: dir, name: ix.items[dir].n }, path, items: children(ix, dir).map(pub) });
+}
+function shareFileOf(R, c) {
+  const id = R.url.searchParams.get('id');
+  if (!validId(id)) throw new HttpError(400, '参数错误');
+  const e = c.index.items[id];
+  if (!e || e.t !== 'f' || !inShare(c.index, c.s, id)) throw new HttpError(404, '文件不存在');
+  return e;
+}
+async function sFile(R) {
+  const c = await openShare(R, R.url.searchParams.get('s'));
+  return serveFile(R, shareFileOf(R, c), R.url.searchParams.has('dl'));
+}
+async function sOffice(R) {
+  const c = await openShare(R, R.url.searchParams.get('s'));
+  return json({ url: await officeUrl(R, shareFileOf(R, c)) });
+}
+async function sZip(R) {
+  const c = await openShare(R, R.url.searchParams.get('s'));
+  const raw = (R.url.searchParams.get('ids') || '').split(',').filter(Boolean);
+  let roots;
+  if (raw.length) {
+    roots = uniqIds(raw).map((id) => {
+      const e = getItem(c.index, id);
+      if (!inShare(c.index, c.s, id)) throw new HttpError(404, '项目不存在');
+      return e;
+    });
+  } else roots = c.s.items.map((id) => c.index.items[id]).filter(Boolean);
+  if (!roots.length) throw new HttpError(404, '分享内容已不存在');
+  return zipResponse(R, c.index, c.head, roots, roots.length === 1 ? roots[0].n : c.s.title);
+}
 /* ---------- 站点配置 / Logo ---------- */
-
 let pubCache = { t: 0, v: null };
-
 async function publicInfo(request, env, missing) {
   const out = { version: VERSION, chunk: CHUNK, title: 'Gitpan', logo: 0, authed: false };
   if (missing.length) return json({ ...out, setup: missing });
@@ -859,7 +1006,6 @@ async function publicInfo(request, env, missing) {
   }
   return json(out);
 }
-
 async function apiConfigGet(R) {
   const { head, index } = await snapshot(R.env);
   const cfg = await getConfig(R.env, head);
@@ -869,7 +1015,6 @@ async function apiConfigGet(R) {
   }
   return json({ title: cfg.title || 'Gitpan', logo: cfg.logo || 0, repo: repoSlug(R.env), branch: head.branch, chunk: CHUNK, stats: { files, folders, bytes } });
 }
-
 async function apiConfigPut(R) {
   const b = await body(R);
   const title = String(b.title == null ? '' : b.title).replace(/[\u0000-\u001f]/g, '').trim().slice(0, 60) || 'Gitpan';
@@ -881,13 +1026,11 @@ async function apiConfigPut(R) {
   pubCache.t = 0;
   return json({ title });
 }
-
 function toB64(u8) {
   let s = '';
   for (let i = 0; i < u8.length; i += 0x8000) s += String.fromCharCode.apply(null, u8.subarray(i, i + 0x8000));
   return btoa(s);
 }
-
 async function apiLogoPut(R) {
   const buf = new Uint8Array(await R.request.arrayBuffer());
   const type = (R.request.headers.get('content-type') || '').split(';')[0];
@@ -905,7 +1048,6 @@ async function apiLogoPut(R) {
   pubCache.t = 0;
   return json({ logo: v });
 }
-
 async function apiLogoDelete(R) {
   await mutate(R.env, '移除站点 Logo', async (tx) => {
     const cfg = await getConfig(R.env, tx.head);
@@ -918,7 +1060,6 @@ async function apiLogoDelete(R) {
   pubCache.t = 0;
   return json({ logo: 0 });
 }
-
 async function getLogo(env) {
   const head = await getHead(env);
   const cfg = await getConfig(env, head);
@@ -934,11 +1075,9 @@ async function getLogo(env) {
     },
   });
 }
-
 /* ======================================================================
  * 路由
  * ==================================================================== */
-
 const ROUTES = {
   'GET list': apiList,
   'GET search': apiSearch,
@@ -953,12 +1092,25 @@ const ROUTES = {
   'GET file': apiFile,
   'HEAD file': apiFile,
   'GET zip': apiZip,
+  'GET office-url': apiOfficeUrl,
+  'POST share/create': apiShareCreate,
+  'GET share/list': apiShareList,
+  'POST share/delete': apiShareDelete,
   'GET config': apiConfigGet,
   'PUT config': apiConfigPut,
   'PUT logo': apiLogoPut,
   'DELETE logo': apiLogoDelete,
 };
-
+/** 无需登录、凭分享链接（及提取码）访问的接口 */
+const SHARE_ROUTES = {
+  'GET s/info': sInfo,
+  'POST s/verify': sVerify,
+  'GET s/list': sList,
+  'GET s/file': sFile,
+  'HEAD s/file': sFile,
+  'GET s/zip': sZip,
+  'GET s/office': sOffice,
+};
 function missingEnv(env) {
   const miss = [];
   if (!env.PASSWORD) miss.push('PASSWORD');
@@ -967,18 +1119,20 @@ function missingEnv(env) {
   if (!env.NAME && !String(env.REPO || '').includes('/')) miss.push('NAME');
   return miss;
 }
-
 async function handle(request, env, ctx) {
   const url = new URL(request.url);
   const method = request.method;
   if (!url.pathname.startsWith('/api/')) {
     if (url.pathname === '/favicon.ico') return new Response(null, { status: 204 });
     if (method !== 'GET' && method !== 'HEAD') return json({ error: '不支持的请求方式' }, 405);
+    if (url.pathname.startsWith('/o/')) {
+      if (missingEnv(env).length) throw new HttpError(500, '缺少环境变量');
+      return officeFile({ request, env, ctx, url });
+    }
     return page(); // 单页应用：任何前端路径都返回页面，不会出现 404
   }
   const route = url.pathname.slice(5).replace(/\/$/, '');
   const missing = missingEnv(env);
-
   if (route === 'public') return publicInfo(request, env, missing);
   if (missing.length) throw new HttpError(500, '缺少环境变量：' + missing.join('、'));
   if (!/^[A-Za-z0-9._-]+\/[A-Za-z0-9._-]+$/.test(repoSlug(env)))
@@ -986,13 +1140,16 @@ async function handle(request, env, ctx) {
   if (route === 'login' && method === 'POST') return login(request, env, url);
   if (route === 'logout') return json({ ok: true }, 200, { 'Set-Cookie': cookieStr('', 0, url) });
   if (route === 'logo' && method === 'GET') return getLogo(env);
-
+  if (route.startsWith('s/')) {
+    const sf = SHARE_ROUTES[method + ' ' + route];
+    if (!sf) throw new HttpError(404, '接口不存在：' + method + ' /api/' + route);
+    return sf({ request, env, ctx, url });
+  }
   if (!(await isAuthed(request, env))) throw new HttpError(401, '未登录或登录已过期');
   const fn = ROUTES[method + ' ' + route];
   if (!fn) throw new HttpError(404, '接口不存在：' + method + ' /api/' + route);
   return fn({ request, env, ctx, url });
 }
-
 function page() {
   return new Response(PAGE, {
     headers: {
@@ -1002,11 +1159,10 @@ function page() {
       'X-Frame-Options': 'DENY',
       'Referrer-Policy': 'same-origin',
       'Content-Security-Policy':
-        "default-src 'self'; img-src 'self' data: blob:; style-src 'self' 'unsafe-inline'; script-src 'self' 'unsafe-inline'; media-src 'self' blob:; frame-src 'self'; connect-src 'self'; base-uri 'none'; frame-ancestors 'none'",
+        "default-src 'self'; img-src 'self' data: blob:; style-src 'self' 'unsafe-inline'; script-src 'self' 'unsafe-inline'; media-src 'self' blob:; frame-src 'self' https://*.officeapps.live.com https://*.live.com; connect-src 'self'; base-uri 'none'; frame-ancestors 'none'",
     },
   });
 }
-
 export default {
   async fetch(request, env, ctx) {
     try {
@@ -1018,12 +1174,10 @@ export default {
     }
   },
 };
-
 /* ======================================================================
  * 前端页面（单页应用，内嵌于 Worker）
  * 注意：下面是 String.raw 模板字符串，前端代码中不要出现反引号和 ${ 。
  * ==================================================================== */
-
 const PAGE = String.raw`<!DOCTYPE html>
 <html lang="zh-CN">
 <head>
@@ -1043,15 +1197,12 @@ button,input,select{font:inherit;color:inherit}
 button{cursor:pointer;border:0;background:none}
 :focus-visible{outline:2px solid var(--acc);outline-offset:2px}
 .ic{display:inline-flex;width:20px;height:20px;flex:none}.ic svg{width:100%;height:100%}
-
 /* 进度条 / 加载 */
 #topbar{position:fixed;top:0;left:0;height:3px;width:0;background:linear-gradient(90deg,var(--acc),var(--acc2));z-index:300;opacity:0;transition:width .5s var(--ease),opacity .3s}
 .spin{width:22px;height:22px;border:2.5px solid var(--line);border-top-color:var(--acc);border-radius:50%;animation:rot .7s linear infinite;flex:none}
 @keyframes rot{to{transform:rotate(360deg)}}
-
 /* 版本号 */
 #version{position:fixed;right:max(14px,env(safe-area-inset-right));bottom:max(8px,env(safe-area-inset-bottom));font-size:12px;color:#9aa1ae;z-index:500;pointer-events:none;user-select:none;letter-spacing:.2px}
-
 /* 登录 */
 .login{min-height:100vh;display:flex;align-items:center;justify-content:center;padding:24px;animation:fade .5s var(--ease) both}
 .lcard{width:min(380px,100%);background:var(--card);border-radius:22px;box-shadow:var(--shadow);padding:36px 30px 30px;text-align:center;transition:transform .4s var(--ease),opacity .4s}
@@ -1064,7 +1215,7 @@ button{cursor:pointer;border:0;background:none}
 .lerr{color:var(--danger);min-height:20px;margin-top:10px;font-size:13px}
 .shake{animation:shake .4s}
 @keyframes shake{20%,60%{transform:translateX(-7px)}40%,80%{transform:translateX(7px)}}
-.btn{height:40px;padding:0 20px;border-radius:11px;background:var(--card2);border:1px solid var(--line);font-weight:500;transition:transform .15s,background .2s,box-shadow .2s,opacity .2s;display:inline-flex;align-items:center;justify-content:center;gap:8px}
+.btn{height:40px;padding:0 20px;border-radius:11px;background:var(--card2);border:1px solid var(--line);font-weight:500;transition:transform .15s,background .2s,box-shadow .2s,opacity .2s;display:inline-flex;align-items:center;justify-content:center;gap:8px;white-space:nowrap;flex:none}
 .btn:hover{background:var(--hover)}.btn:active{transform:scale(.97)}
 .btn.pri{background:var(--acc);border-color:var(--acc);color:#fff}.btn.pri:hover{filter:brightness(1.07)}
 .btn.danger{background:var(--danger);border-color:var(--danger);color:#fff}
@@ -1072,12 +1223,10 @@ button{cursor:pointer;border:0;background:none}
 .btn[disabled]{opacity:.55;pointer-events:none}
 .setup{max-width:460px;margin:20vh auto;padding:0 20px;text-align:left}
 .setup code{background:var(--card2);border:1px solid var(--line);padding:1px 7px;border-radius:6px}
-
 /* 圆形 Logo */
 .logo{border-radius:50%;overflow:hidden;flex:none;background:linear-gradient(135deg,var(--acc),var(--acc2));display:flex;align-items:center;justify-content:center;color:#fff;box-shadow:0 0 0 2px var(--card),0 0 0 3.5px var(--line)}
 .logo img{width:100%;height:100%;object-fit:cover;display:block}
 .logo .ic{width:56%;height:56%}
-
 /* 头部 */
 #main{min-height:100vh;display:flex;flex-direction:column;animation:fade .45s var(--ease) both}
 @keyframes fade{from{opacity:0}to{opacity:1}}
@@ -1087,14 +1236,14 @@ button{cursor:pointer;border:0;background:none}
 .brand .logo{width:40px;height:40px}
 .bt{font-size:19px;font-weight:700;letter-spacing:.2px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
 .hr{display:flex;align-items:center;gap:6px}
-.ib{width:38px;height:38px;border-radius:50%;display:inline-flex;align-items:center;justify-content:center;color:var(--sub);transition:background .2s,color .2s,transform .2s}
+.ib{width:38px;height:38px;border-radius:50%;display:inline-flex;align-items:center;justify-content:center;color:var(--sub);transition:background .2s,color .2s,transform .2s;flex:none}
 .ib:hover{background:var(--tint);color:var(--acc)}.ib:active{transform:scale(.9)}
+.ib.danger:hover{background:rgba(239,68,68,.12);color:var(--danger)}
 .ib.sm{width:30px;height:30px}.ib.sm .ic{width:17px;height:17px}
 .sbox{display:flex;align-items:center;background:var(--card);border:1px solid var(--line);border-radius:22px;padding-left:2px;transition:border-color .2s,box-shadow .2s}
 .sbox:focus-within{border-color:var(--acc);box-shadow:0 0 0 4px var(--tint)}
 .sbox input{border:0;background:none;outline:0;height:36px;width:210px;padding-right:14px;transition:width .3s var(--ease),padding .3s,opacity .3s}
 .sbox .ib{width:34px;height:34px}
-
 /* 主体 */
 .wrap{max-width:1100px;width:100%;margin:0 auto;padding:4px 16px 0;flex:1}
 .crumb{display:flex;align-items:center;gap:2px;overflow-x:auto;white-space:nowrap;padding:8px 2px 14px;scrollbar-width:none}
@@ -1124,7 +1273,7 @@ button{cursor:pointer;border:0;background:none}
 .sz,.tm{color:var(--sub);font-size:13px}
 .fi{width:36px;height:36px;border-radius:10px;display:inline-flex;align-items:center;justify-content:center;flex:none;color:var(--c,#94a3b8);background:color-mix(in srgb,var(--c,#94a3b8) 14%,transparent);transition:transform .25s var(--ease)}
 .row:hover .fi{transform:scale(1.07)}
-.t-dir{--c:#f59e0b}.t-img{--c:#10b981}.t-txt{--c:#64748b}.t-code{--c:#6366f1}.t-video{--c:#ec4899}.t-audio{--c:#8b5cf6}.t-zip{--c:#f97316}.t-pdf{--c:#ef4444}.t-file{--c:#94a3b8}
+.t-dir{--c:#f59e0b}.t-img{--c:#10b981}.t-txt{--c:#64748b}.t-code{--c:#6366f1}.t-video{--c:#ec4899}.t-audio{--c:#8b5cf6}.t-zip{--c:#f97316}.t-pdf{--c:#ef4444}.t-office{--c:#2563eb}.t-file{--c:#94a3b8}
 .cb{display:inline-flex;align-items:center;justify-content:center;width:28px;height:28px;cursor:pointer}
 .cb input{position:absolute;opacity:0;width:0;height:0}
 .bx{width:20px;height:20px;border-radius:6px;border:1.8px solid #b6bdca;display:inline-flex;align-items:center;justify-content:center;color:#fff;transition:background .18s,border-color .18s,transform .18s}
@@ -1139,10 +1288,13 @@ button{cursor:pointer;border:0;background:none}
 .empty .ic{width:54px;height:54px;opacity:.35;margin-bottom:10px}
 .skel{padding:20px}.skel i{display:block;height:36px;border-radius:10px;margin-bottom:12px;background:linear-gradient(90deg,var(--card2),var(--hover),var(--card2));background-size:200% 100%;animation:sk 1.2s infinite}
 @keyframes sk{to{background-position:-200% 0}}
-.foot{display:flex;justify-content:center;padding:34px 16px calc(46px + env(safe-area-inset-bottom))}
-.setbtn{display:inline-flex;align-items:center;gap:8px;color:var(--sub);padding:8px 18px;border-radius:22px;transition:background .2s,color .2s,transform .2s}
+.foot{display:flex;justify-content:center;gap:8px;flex-wrap:wrap;padding:34px 16px calc(46px + env(safe-area-inset-bottom))}
+.setbtn{display:inline-flex;align-items:center;gap:8px;color:var(--sub);padding:8px 18px;border-radius:22px;transition:background .2s,color .2s,transform .2s;white-space:nowrap}
 .setbtn:hover{background:var(--card);color:var(--acc);box-shadow:var(--shadow)}.setbtn:active{transform:scale(.96)}
-
+/* 分享页信息 */
+.shinfo{padding:6px 4px 4px}
+.shit{font-size:20px;font-weight:700;word-break:break-all}
+.shis{color:var(--sub);font-size:13px;margin-top:2px}
 /* 右下角操作按钮 */
 .fabs{position:fixed;right:max(18px,env(safe-area-inset-right));bottom:calc(36px + env(safe-area-inset-bottom));width:48px;height:0;z-index:60}
 .fg{position:absolute;right:0;bottom:0;display:flex;flex-direction:column;align-items:flex-end;transition:opacity .25s,visibility 0s}
@@ -1158,13 +1310,14 @@ button{cursor:pointer;border:0;background:none}
 .fab::after{content:attr(data-tip);position:absolute;right:calc(100% + 12px);top:50%;transform:translate(8px,-50%);background:#1d2330;color:#fff;font-size:12.5px;padding:6px 11px;border-radius:8px;white-space:nowrap;opacity:0;pointer-events:none;transition:opacity .18s,transform .22s var(--ease)}
 @media (hover:hover){.fab:hover::after{opacity:1;transform:translate(0,-50%)}}
 .fab:focus-visible::after{opacity:1;transform:translate(0,-50%)}
-
 /* 上传任务框 */
-.ub{position:fixed;top:72px;right:16px;width:min(370px,calc(100vw - 24px));background:var(--card);border-radius:16px;box-shadow:var(--shadow2);border:1px solid var(--line);z-index:70;overflow:hidden;
+.ub{position:fixed;top:72px;right:16px;width:min(400px,calc(100vw - 24px));background:var(--card);border-radius:16px;box-shadow:var(--shadow2);border:1px solid var(--line);z-index:70;overflow:hidden;
  transform:translateX(24px);opacity:0;visibility:hidden;transition:transform .4s var(--ease),opacity .3s,visibility 0s .4s}
 .ub.show{transform:none;opacity:1;visibility:visible;transition:transform .4s var(--ease),opacity .3s}
 .ubh{display:flex;align-items:center;gap:8px;padding:10px 8px 10px 16px;border-bottom:1px solid var(--line)}
 .ubt{flex:1;font-weight:600;min-width:0;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;display:flex;align-items:center;gap:8px}
+.ubt>span{min-width:0;overflow:hidden;text-overflow:ellipsis}
+.ubt .ubs{flex:none;font-weight:400;font-size:12px;color:var(--sub);margin-left:auto}
 .ubt.ok{color:var(--ok)}.ubt.part{color:var(--warn)}.ubt.bad{color:var(--danger)}
 .ubb{max-height:min(46vh,360px);overflow:auto;transition:max-height .35s var(--ease)}
 .ub.min .ubb{max-height:0}
@@ -1174,11 +1327,10 @@ button{cursor:pointer;border:0;background:none}
 .ui{flex:1;min-width:0}.un{white-space:nowrap;overflow:hidden;text-overflow:ellipsis;font-size:13.5px;font-weight:500}
 .up{height:5px;border-radius:5px;background:var(--line);margin:6px 0 4px;overflow:hidden}
 .up i{display:block;height:100%;width:0;background:linear-gradient(90deg,var(--acc),var(--acc2));border-radius:5px;transition:width .3s linear}
-.us{font-size:12px;color:var(--sub);white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.us{font-size:12px;line-height:1.45;color:var(--sub);word-break:break-all}
 .s-ok .up i{background:var(--ok)}.s-err .up i{background:var(--danger)}.s-err .us{color:var(--danger)}
 .s-wait .up i{opacity:.4}
 .ut .fi{width:32px;height:32px}.ut .fi .ic{width:17px;height:17px}
-
 /* 弹窗 */
 .mask{position:fixed;inset:0;z-index:200;background:rgba(10,14,22,.45);backdrop-filter:blur(3px);-webkit-backdrop-filter:blur(3px);display:flex;align-items:center;justify-content:center;padding:16px;opacity:0;transition:opacity .28s}
 .mask.show{opacity:1}
@@ -1188,13 +1340,18 @@ button{cursor:pointer;border:0;background:none}
 .dh{padding:20px 22px 6px;font-size:17px;font-weight:700}
 .db{padding:10px 22px;overflow:auto;color:var(--text)}.db p{color:var(--sub);line-height:1.6;word-break:break-all}
 .df{display:flex;justify-content:flex-end;gap:10px;padding:12px 22px 20px}
+.fld{margin-bottom:14px}
+.fld>.fl{display:block;font-size:13px;color:var(--sub);margin-bottom:6px;font-weight:500}
+.fld .hint{font-size:12px;color:var(--sub);margin-top:6px}
+.cprow{display:flex;gap:8px;align-items:center}
+.cprow .inp{flex:1;min-width:0}
+.seg.full{display:flex;width:100%}.seg.full button{flex:1;padding:6px 6px;white-space:nowrap}
 .pick .pcrumb{display:flex;flex-wrap:wrap;gap:2px;margin-bottom:8px;align-items:center}
 .pick .pcrumb a{padding:3px 8px;border-radius:8px;cursor:pointer;color:var(--sub);font-size:13px}.pick .pcrumb a:hover{background:var(--tint);color:var(--acc)}.pick .pcrumb a.cur{color:var(--text);font-weight:600;cursor:default}.pick .pcrumb a.cur:hover{background:none;color:var(--text)}
 .plist{border:1px solid var(--line);border-radius:12px;height:260px;overflow:auto;background:var(--card2)}
 .pi{display:flex;align-items:center;gap:10px;padding:9px 12px;cursor:pointer;border-bottom:1px solid var(--line);transition:background .15s;animation:rise .3s var(--ease) both}
 .pi:hover{background:var(--tint)}.pi:last-child{border-bottom:0}.pi .fi{width:30px;height:30px}.pi .fi .ic{width:16px;height:16px}
 .pe{height:100%;display:flex;align-items:center;justify-content:center;color:var(--sub)}
-
 /* 预览 */
 .mask.pvm{background:rgba(8,10,14,.8);backdrop-filter:blur(8px);padding:3vh 3vw}
 .pv{width:min(1100px,100%);height:min(900px,100%);background:var(--card);border-radius:18px;box-shadow:var(--shadow2);display:flex;flex-direction:column;overflow:hidden;transform:translateY(20px) scale(.96);transition:transform .4s var(--ease)}
@@ -1213,8 +1370,7 @@ button{cursor:pointer;border:0;background:none}
 .nav{position:absolute;top:50%;width:44px;height:44px;margin-top:-22px;border-radius:50%;background:rgba(20,24,33,.55);color:#fff;display:flex;align-items:center;justify-content:center;transition:background .2s,transform .2s,opacity .2s;z-index:2;backdrop-filter:blur(4px)}
 .nav:hover{background:rgba(20,24,33,.85)}.nav:active{transform:scale(.92)}.nav.l{left:14px}.nav.r{right:14px}.nav.l .ic{transform:rotate(180deg)}
 .pvs{position:absolute;inset:0;display:flex;align-items:center;justify-content:center;pointer-events:none}
-
-/* 设置页 */
+/* 设置页 / 我的分享页 */
 .setv{position:fixed;inset:0;z-index:150;background:var(--bg);overflow:auto;opacity:0;transform:translateY(28px);transition:opacity .3s,transform .45s var(--ease);padding-bottom:70px}
 .setv.show{opacity:1;transform:none}
 .sin{max-width:720px;margin:0 auto;padding:calc(10px + env(safe-area-inset-top)) 16px 40px}
@@ -1233,7 +1389,18 @@ button{cursor:pointer;border:0;background:none}
 .seg button.on{background:var(--card);color:var(--acc);box-shadow:0 1px 4px rgba(20,30,60,.15);font-weight:600}
 select.inp{width:auto;min-width:140px;padding:0 10px}
 .kv{color:var(--sub);word-break:break-all;text-align:right}
-
+.shi{display:flex;align-items:flex-start;gap:12px;padding:14px 0;border-bottom:1px solid var(--line)}
+.shi:last-child{border-bottom:0}
+.shi.exp .shm{opacity:.65}
+.shm{flex:1;min-width:0}
+.sht{display:flex;align-items:center;min-width:0}
+.sht .n{flex:0 1 auto}
+.tag{flex:none;font-size:11px;padding:1px 8px;border-radius:10px;margin-left:8px;font-weight:500}
+.tag.ok{color:var(--ok);background:rgba(16,185,129,.12)}.tag.bad{color:var(--danger);background:rgba(239,68,68,.12)}
+.shs{color:var(--sub);font-size:12.5px;margin-top:2px;word-break:break-all}
+.shl{display:block;font-size:12.5px;color:var(--acc);margin-top:2px;word-break:break-all;text-decoration:none}
+.shl:hover{text-decoration:underline}
+.sha{display:flex;gap:2px;flex:none}
 /* 提示 */
 #toasts{position:fixed;left:50%;bottom:calc(70px + env(safe-area-inset-bottom));transform:translateX(-50%);z-index:600;display:flex;flex-direction:column;align-items:center;gap:8px;pointer-events:none;width:calc(100% - 32px)}
 .toast{background:#1d2330;color:#fff;padding:10px 18px;border-radius:24px;box-shadow:var(--shadow2);display:flex;align-items:center;gap:10px;max-width:100%;animation:toastIn .4s var(--ease) both;font-size:13.5px}
@@ -1242,13 +1409,11 @@ select.inp{width:auto;min-width:140px;padding:0 10px}
 .toast .spin{width:18px;height:18px;border-color:rgba(255,255,255,.25);border-top-color:#fff}
 @keyframes toastIn{from{opacity:0;transform:translateY(14px) scale(.95)}}
 @keyframes toastOut{to{opacity:0;transform:translateY(8px) scale(.96)}}
-
 /* 拖拽上传 */
 .drop{position:fixed;inset:0;z-index:250;background:rgba(59,130,246,.14);backdrop-filter:blur(3px);display:flex;align-items:center;justify-content:center;opacity:0;pointer-events:none;transition:opacity .2s}
 .drop.show{opacity:1}
 .drop div{border:3px dashed var(--acc);border-radius:26px;padding:50px 60px;font-size:18px;font-weight:600;color:var(--acc);background:var(--card);display:flex;flex-direction:column;align-items:center;gap:10px;transform:scale(.94);transition:transform .3s var(--ease)}
 .drop.show div{transform:none}.drop .ic{width:44px;height:44px}
-
 /* 手机端 */
 @media (max-width:640px){
  .hin{height:58px}.bt{font-size:17px}
@@ -1271,19 +1436,17 @@ select.inp{width:auto;min-width:140px;padding:0 10px}
 <div id="topbar"></div>
 <div id="app"></div>
 <div id="toasts"></div>
-<div id="version">版本0.0.1b</div>
+<div id="version">版本0.1.0b</div>
 <script>
 (function () {
 'use strict';
-
 /* ================= 基础工具 ================= */
 var CHUNK = 20 * 1024 * 1024;
-var VER = '0.0.1b';
+var VER = '0.1.0b';
 var $ = function (s, r) { return (r || document).querySelector(s); };
 function ls(k, v) { try { if (v === undefined) return localStorage.getItem(k); localStorage.setItem(k, v); } catch (e) {} return null; }
 function sleep(ms) { return new Promise(function (r) { setTimeout(r, ms); }); }
 function uid() { var a = new Uint8Array(8); crypto.getRandomValues(a); return Array.from(a, function (b) { return ('0' + b.toString(16)).slice(-2); }).join(''); }
-
 var IC = {
   upload: '<path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/><polyline points="17 8 12 3 7 8"/><line x1="12" y1="3" x2="12" y2="15"/>',
   fileup: '<path d="M15 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V7Z"/><path d="M14 2v4a2 2 0 0 0 2 2h4"/><path d="M12 12v6"/><path d="m9 15 3-3 3 3"/>',
@@ -1294,6 +1457,8 @@ var IC = {
   move: '<polyline points="5 9 2 12 5 15"/><polyline points="9 5 12 2 15 5"/><polyline points="15 19 12 22 9 19"/><polyline points="19 9 22 12 19 15"/><line x1="2" y1="12" x2="22" y2="12"/><line x1="12" y1="2" x2="12" y2="22"/>',
   copy: '<rect width="14" height="14" x="8" y="8" rx="2" ry="2"/><path d="M4 16c-1.1 0-2-.9-2-2V4c0-1.1.9-2 2-2h10c1.1 0 2 .9 2 2"/>',
   download: '<path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/><polyline points="7 10 12 15 17 10"/><line x1="12" y1="15" x2="12" y2="3"/>',
+  share: '<circle cx="18" cy="5" r="3"/><circle cx="6" cy="12" r="3"/><circle cx="18" cy="19" r="3"/><line x1="8.59" x2="15.42" y1="13.51" y2="17.49"/><line x1="15.42" x2="8.59" y1="6.51" y2="10.49"/>',
+  link: '<path d="M10 13a5 5 0 0 0 7.54.54l3-3a5 5 0 0 0-7.07-7.07l-1.72 1.71"/><path d="M14 11a5 5 0 0 0-7.54-.54l-3 3a5 5 0 0 0 7.07 7.07l1.71-1.71"/>',
   trash: '<path d="M3 6h18"/><path d="M19 6v14c0 1-1 2-2 2H7c-1 0-2-1-2-2V6"/><path d="M8 6V4c0-1 1-2 2-2h4c1 0 2 1 2 2v2"/>',
   settings: '<path d="M12.22 2h-.44a2 2 0 0 0-2 2v.18a2 2 0 0 1-1 1.73l-.43.25a2 2 0 0 1-2 0l-.15-.08a2 2 0 0 0-2.73.73l-.22.38a2 2 0 0 0 .73 2.73l.15.1a2 2 0 0 1 1 1.72v.51a2 2 0 0 1-1 1.74l-.15.09a2 2 0 0 0-.73 2.73l.22.38a2 2 0 0 0 2.73.73l.15-.08a2 2 0 0 1 2 0l.43.25a2 2 0 0 1 1 1.73V20a2 2 0 0 0 2 2h.44a2 2 0 0 0 2-2v-.18a2 2 0 0 1 1-1.73l.43-.25a2 2 0 0 1 2 0l.15.08a2 2 0 0 0 2.73-.73l.22-.39a2 2 0 0 0-.73-2.73l-.15-.08a2 2 0 0 1-1-1.74v-.5a2 2 0 0 1 1-1.74l.15-.09a2 2 0 0 0 .73-2.73l-.22-.38a2 2 0 0 0-2.73-.73l-.15.08a2 2 0 0 1-2 0l-.43-.25a2 2 0 0 1-1-1.73V4a2 2 0 0 0-2-2z"/><circle cx="12" cy="12" r="3"/>',
   search: '<circle cx="11" cy="11" r="8"/><path d="m21 21-4.3-4.3"/>',
@@ -1361,29 +1526,41 @@ function fmtEta(s) {
   if (s < 3600) return Math.floor(s / 60) + ' 分 ' + Math.floor(s % 60) + ' 秒';
   return Math.floor(s / 3600) + ' 小时 ' + Math.floor((s % 3600) / 60) + ' 分';
 }
-
 var EXTS = {
   img: 'png jpg jpeg gif webp bmp svg ico avif',
   video: 'mp4 webm ogv mov m4v',
   audio: 'mp3 wav ogg m4a flac aac opus',
   pdf: 'pdf',
+  office: 'doc docx docm xls xlsx xlsm ppt pptx pptm pps ppsx',
   zip: 'zip rar 7z tar gz tgz bz2 xz',
   txt: 'txt md markdown log csv tsv ini conf cfg bat rtf',
   code: 'js mjs cjs ts tsx jsx css scss html htm xml json yml yaml toml py java c cpp h hpp go rs php rb sh sql vue lua kt swift'
 };
 var EXMAP = {};
 Object.keys(EXTS).forEach(function (k) { EXTS[k].split(' ').forEach(function (e) { EXMAP[e] = k; }); });
-var ICO = { dir: 'folder', img: 'image', txt: 'filetext', code: 'code', video: 'play', audio: 'music', zip: 'archive', pdf: 'filetext', file: 'file' };
-var PREV = { img: 1, video: 1, audio: 1, pdf: 1, txt: 1, code: 1 };
+var ICO = { dir: 'folder', img: 'image', txt: 'filetext', code: 'code', video: 'play', audio: 'music', zip: 'archive', pdf: 'filetext', office: 'filetext', file: 'file' };
+var PREV = { img: 1, video: 1, audio: 1, pdf: 1, office: 1, txt: 1, code: 1 };
 function ftype(n) { var i = n.lastIndexOf('.'); return i < 0 ? 'file' : (EXMAP[n.slice(i + 1).toLowerCase()] || 'file'); }
-function fileURL(id, dl) { return '/api/file?id=' + id + (dl ? '&dl=1' : ''); }
+/* 地址：普通模式访问网盘文件，分享模式访问分享内的文件 */
+function fileURL(id, dl) { return (S.share ? '/api/s/file?s=' + S.share.id + '&id=' : '/api/file?id=') + id + (dl ? '&dl=1' : ''); }
+function zipURL(ids) { return (S.share ? '/api/s/zip?s=' + S.share.id + '&ids=' : '/api/zip?ids=') + ids; }
+async function officeSrc(it) {
+  var d = await api(S.share ? 's/office?s=' + S.share.id + '&id=' + it.id : 'office-url?id=' + it.id);
+  return d.url;
+}
 function download(url) { var a = el('a', { href: url, download: '' }); document.body.appendChild(a); a.click(); a.remove(); }
-
+async function copyText(s) {
+  try { await navigator.clipboard.writeText(s); toast('已复制', 'ok'); return; } catch (e) {}
+  var ta = el('textarea', { style: 'position:fixed;opacity:0;left:-999px;top:0' });
+  ta.value = s; document.body.appendChild(ta); ta.select();
+  var ok = false; try { ok = document.execCommand('copy'); } catch (e) {}
+  ta.remove();
+  toast(ok ? '已复制' : '复制失败，请手动复制', ok ? 'ok' : 'err');
+}
 /* ================= 全局状态 ================= */
-var S = { cfg: { title: 'Gitpan', logo: 0 }, dir: 'root', path: [], items: [], sel: new Set(), mode: 'dir', q: '', rows: {}, ready: false, sort: parseInt(ls('gp_sort') || '0', 10) || 0 };
+var S = { cfg: { title: 'Gitpan', logo: 0 }, dir: 'root', path: [], items: [], sel: new Set(), mode: 'dir', q: '', rows: {}, ready: false, share: null, sort: parseInt(ls('gp_sort') || '0', 10) || 0 };
 var UI = {};
 var MASKS = [];
-
 /* ================= 主题 ================= */
 function isDark() { var p = ls('gp_theme') || 'auto'; return p === 'dark' || (p === 'auto' && window.matchMedia('(prefers-color-scheme: dark)').matches); }
 function applyTheme() {
@@ -1391,9 +1568,9 @@ function applyTheme() {
   var m = $('meta[name=theme-color]'); if (m) m.content = isDark() ? '#0e1117' : '#f2f4f8';
   if (UI.themeBtn) { UI.themeBtn.innerHTML = ''; UI.themeBtn.appendChild(icon(isDark() ? 'sun' : 'moon')); }
 }
+function toggleTheme() { ls('gp_theme', isDark() ? 'light' : 'dark'); applyTheme(); }
 try { window.matchMedia('(prefers-color-scheme: dark)').addEventListener('change', applyTheme); } catch (e) {}
 applyTheme();
-
 /* ================= 提示 / 顶部进度条 ================= */
 function toast(msg, type, ms) {
   var t = el('div', { class: 'toast ' + (type || '') }, type === 'load' ? el('div', { class: 'spin' }) : (type === 'ok' ? icon('check') : (type === 'err' ? icon('alert') : null)), el('span', { text: msg }));
@@ -1409,7 +1586,6 @@ function bar(on) {
   if (on) { barN++; b.style.opacity = 1; b.style.width = '72%'; }
   else if (--barN <= 0) { barN = 0; b.style.width = '100%'; setTimeout(function () { if (!barN) { b.style.opacity = 0; setTimeout(function () { if (!barN) b.style.width = 0; }, 300); } }, 250); }
 }
-
 /* ================= 网络请求 ================= */
 async function api(path, opt) {
   opt = opt || {};
@@ -1418,11 +1594,13 @@ async function api(path, opt) {
   var r = await fetch('/api/' + path, init);
   var data = null;
   try { data = await r.json(); } catch (e) {}
-  if (r.status === 401) { showLogin(); throw new Error('登录已过期，请重新登录'); }
+  if (r.status === 401 && !S.share) { showLogin(); throw new Error('登录已过期，请重新登录'); }
   if (!r.ok) {
-    if (data && data.error) throw new Error(data.error);
-    if (r.status === 404) throw new Error('接口不存在（404）：请确认已部署最新版 worker.js，且访问的是 Worker 的地址');
-    throw new Error('请求失败（HTTP ' + r.status + '）');
+    var msg;
+    if (data && data.error) msg = data.error;
+    else if (r.status === 404) msg = '接口不存在（404）：请确认已部署最新版 worker.js，且访问的是 Worker 的地址';
+    else msg = '请求失败（HTTP ' + r.status + '）';
+    var er = new Error(msg); er.status = r.status; throw er;
   }
   return data;
 }
@@ -1430,7 +1608,6 @@ async function run(label, fn) {
   var t = toast(label, 'load');
   try { return await fn(); } catch (e) { toast(e.message, 'err'); throw e; } finally { t.close(); }
 }
-
 /* ================= 弹窗 ================= */
 function openMask(cls) {
   var m = el('div', { class: 'mask ' + (cls || '') });
@@ -1455,15 +1632,22 @@ function dialog(o) {
     var m = openMask();
     var okb = el('button', { class: 'btn ' + (o.danger ? 'danger' : 'pri'), text: o.ok || '确定' });
     var cb = el('button', { class: 'btn', text: '取消' });
-    var dl = el('div', { class: 'dlg' + (o.wide ? ' wide' : '') }, el('div', { class: 'dh', text: o.title }), el('div', { class: 'db' }, o.body), el('div', { class: 'df' }, [cb, okb]));
+    var dl = el('div', { class: 'dlg' + (o.wide ? ' wide' : '') }, el('div', { class: 'dh', text: o.title }), el('div', { class: 'db' }, o.body), el('div', { class: 'df' }, o.single ? [okb] : [cb, okb]));
     m.appendChild(dl);
-    var fin = false;
+    var fin = false, busy = false;
     function done(v) { if (fin) return; fin = true; m.close(); resolve(v); }
     m.esc = function () { done(null); };
     m.addEventListener('mousedown', function (e) { if (e.target === m) done(null); });
     cb.onclick = function () { done(null); };
     okb.onclick = async function () {
-      if (o.check) { var v = await o.check(); if (v === false || v == null) return; done(v); } else done(true);
+      if (busy) return;
+      if (o.check) {
+        busy = true;
+        var v;
+        try { v = await o.check(); } finally { busy = false; }
+        if (v === false || v == null) return;
+        done(v);
+      } else done(true);
     };
     if (o.focus) {
       o.focus.addEventListener('keydown', function (e) { if (e.key === 'Enter') { e.preventDefault(); okb.click(); } });
@@ -1486,7 +1670,6 @@ function askText(title, val, ok, isFile) {
   });
 }
 function confirmBox(title, text, ok, danger) { return dialog({ title: title, body: el('p', { text: text }), ok: ok, danger: danger }); }
-
 async function pickFolder(title, okText, exclude) {
   var cur = { dir: 'root', path: [] };
   var crumbs = el('div', { class: 'pcrumb' }), list = el('div', { class: 'plist' });
@@ -1513,7 +1696,6 @@ async function pickFolder(title, okText, exclude) {
   nav('root');
   return p;
 }
-
 /* ================= 登录 ================= */
 function closeAll() { MASKS.slice().forEach(function (m) { m.close(); }); document.querySelectorAll('.setv').forEach(function (v) { v.remove(); }); }
 function logoNode(cls) {
@@ -1560,7 +1742,6 @@ function showLogin() {
   app.appendChild(el('div', { class: 'login' }, card));
   setTimeout(function () { pw.focus(); }, 100);
 }
-
 /* ================= 主界面 ================= */
 function hashDir() { var h = location.hash.slice(1); return /^[0-9a-f]{16}$/.test(h) ? h : 'root'; }
 function go(id) {
@@ -1570,29 +1751,34 @@ function go(id) {
   if (id === 'root' && location.hash) history.replaceState(null, '', location.pathname);
 }
 window.addEventListener('hashchange', function () { if (S.ready) { S.mode = 'dir'; UI.sInp && (UI.sInp.value = ''); load(hashDir()); } });
-
-function startApp() {
-  S.ready = true;
-  var app = $('#app'); app.innerHTML = '';
-  UI = {};
-  UI.logo = el('div'); UI.title = el('div', { class: 'bt' });
-  UI.sInp = el('input', { type: 'search', placeholder: '搜索文件和文件夹', autocomplete: 'off', 'aria-label': '搜索' });
-  UI.sbox = el('div', { class: 'sbox' }, el('button', { class: 'ib', 'aria-label': '搜索', onclick: function () { UI.sbox.classList.toggle('open'); UI.sInp.focus(); } }, icon('search')), UI.sInp);
-  UI.themeBtn = el('button', { class: 'ib', 'aria-label': '切换主题', onclick: function () { ls('gp_theme', isDark() ? 'light' : 'dark'); applyTheme(); } });
-  UI.brand = el('div', { class: 'brand', onclick: function () { go('root'); } }, UI.logo, UI.title);
-  var hdr = el('header', { class: 'hdr' }, el('div', { class: 'hin' }, UI.brand, el('div', { class: 'hr' }, UI.sbox, UI.themeBtn)));
-
-  UI.crumb = el('nav', { class: 'crumb' });
+/* 悬浮圆形按钮 */
+function fab(ic, tip, fn, cls, d) { return el('button', { class: 'fab ' + (cls || ''), 'data-tip': tip, 'aria-label': tip, onclick: fn, style: '--d:' + d }, icon(ic)); }
+/* 文件列表卡片（主界面与分享页共用） */
+function buildCard() {
   UI.cnt = el('div', { class: 'cnt' });
   UI.sortBtn = el('button', { class: 'sortb', onclick: function () { S.sort = (S.sort + 1) % SORTS.length; ls('gp_sort', S.sort); renderList(true); } });
   UI.all = el('input', { type: 'checkbox', 'aria-label': '全选' });
   UI.all.onchange = function () { if (UI.all.checked) S.items.forEach(function (x) { S.sel.add(x.id); }); else S.sel.clear(); syncSel(); };
   UI.rows = el('div', { class: 'rows' });
   var hd = el('div', { class: 'hd' }, el('label', { class: 'cb' }, UI.all, el('span', { class: 'bx' }, icon('check'))), el('div', { text: '名称' }), el('div', { class: 'sz', text: '大小' }), el('div', { class: 'tm', text: '修改时间' }));
-  var card = el('div', { class: 'card' }, el('div', { class: 'tb' }, UI.cnt, UI.sortBtn), hd, UI.rows);
-  var foot = el('div', { class: 'foot' }, el('button', { class: 'setbtn', onclick: openSettings }, icon('settings'), '设置'));
+  return el('div', { class: 'card' }, el('div', { class: 'tb' }, UI.cnt, UI.sortBtn), hd, UI.rows);
+}
+function startApp() {
+  S.ready = true; S.share = null;
+  var app = $('#app'); app.innerHTML = '';
+  UI = {};
+  UI.logo = el('div'); UI.title = el('div', { class: 'bt' });
+  UI.sInp = el('input', { type: 'search', placeholder: '搜索文件和文件夹', autocomplete: 'off', 'aria-label': '搜索' });
+  UI.sbox = el('div', { class: 'sbox' }, el('button', { class: 'ib', 'aria-label': '搜索', onclick: function () { UI.sbox.classList.toggle('open'); UI.sInp.focus(); } }, icon('search')), UI.sInp);
+  UI.themeBtn = el('button', { class: 'ib', 'aria-label': '切换主题', onclick: toggleTheme });
+  UI.brand = el('div', { class: 'brand', onclick: function () { go('root'); } }, UI.logo, UI.title);
+  var hdr = el('header', { class: 'hdr' }, el('div', { class: 'hin' }, UI.brand, el('div', { class: 'hr' }, UI.sbox, UI.themeBtn)));
+  UI.crumb = el('nav', { class: 'crumb' });
+  var card = buildCard();
+  var foot = el('div', { class: 'foot' },
+    el('button', { class: 'setbtn', onclick: openSettings }, icon('settings'), '设置'),
+    el('button', { class: 'setbtn', onclick: openShares }, icon('link'), '我的分享'));
   var main = el('div', { id: 'main' }, hdr, el('div', { class: 'wrap' }, UI.crumb, card), foot);
-
   UI.fileIn = el('input', { type: 'file', multiple: true, hidden: true });
   UI.dirIn = el('input', { type: 'file', hidden: true, webkitdirectory: true });
   UI.fileIn.onchange = function () { enqueue(Array.from(UI.fileIn.files).map(function (f) { return { file: f, rel: [] }; })); UI.fileIn.value = ''; };
@@ -1600,19 +1786,16 @@ function startApp() {
     enqueue(Array.from(UI.dirIn.files).map(function (f) { var p = (f.webkitRelativePath || f.name).split('/'); return { file: f, rel: p.slice(0, -1) }; }));
     UI.dirIn.value = '';
   };
-  function fab(ic, tip, fn, cls, d) { return el('button', { class: 'fab ' + (cls || ''), 'data-tip': tip, 'aria-label': tip, onclick: fn, style: '--d:' + d }, icon(ic)); }
-  UI.bRename = fab('edit', '重命名', opRename, '', 4);
+  UI.bRename = fab('edit', '重命名', opRename, '', 5);
   UI.gIdle = el('div', { class: 'fg' }, fab('fileup', '上传文件', function () { UI.fileIn.click(); }, 'pri', 2), fab('folderup', '上传文件夹', function () { UI.dirIn.click(); }, '', 1), fab('folderplus', '新建文件夹', opMkdir, '', 0));
-  UI.gSel = el('div', { class: 'fg hide' }, UI.bRename, fab('move', '移动', opMove, '', 3), fab('copy', '复制', opCopy, '', 2), fab('download', '下载', opDownload, '', 1), fab('trash', '删除', opDelete, 'danger', 0));
+  UI.gSel = el('div', { class: 'fg hide' }, UI.bRename, fab('move', '移动', opMove, '', 4), fab('copy', '复制', opCopy, '', 3), fab('download', '下载', opDownload, '', 2), fab('share', '分享', opShare, '', 1), fab('trash', '删除', opDelete, 'danger', 0));
   UI.fabs = el('div', { class: 'fabs' }, UI.gIdle, UI.gSel);
-
   UI.ubT = el('div', { class: 'ubt' });
   UI.ubL = el('div', { class: 'ubb' });
   UI.ubX = el('button', { class: 'ib sm', 'aria-label': '关闭', onclick: function () { if (!U.running) { U.tasks = []; UI.ub.classList.remove('show'); } } }, icon('x'));
   UI.ub = el('div', { class: 'ub' }, el('div', { class: 'ubh' }, UI.ubT,
     el('button', { class: 'ib sm', 'aria-label': '折叠', onclick: function () { UI.ub.classList.toggle('min'); } }, icon('chevup', 'chev')), UI.ubX), UI.ubL);
   UI.drop = el('div', { class: 'drop' }, el('div', null, icon('upload'), '松开鼠标，上传到当前文件夹'));
-
   app.appendChild(main); app.appendChild(UI.fabs); app.appendChild(UI.ub); app.appendChild(UI.fileIn); app.appendChild(UI.dirIn); app.appendChild(UI.drop);
   renderBrand(); applyTheme(); bindSearch(); bindDrop();
   renderTasks();
@@ -1622,23 +1805,22 @@ function renderBrand() {
   var n = logoNode(); UI.logo.replaceWith(n); UI.logo = n;
   UI.title.textContent = S.cfg.title; setMeta();
 }
-
 /* ---------- 加载目录 ---------- */
 async function load(dir) {
   S.mode = 'dir';
   bar(true);
   if (!S.items.length) { UI.rows.innerHTML = ''; UI.rows.appendChild(el('div', { class: 'skel' }, el('i'), el('i'), el('i'))); }
   try {
-    var d = await api('list?dir=' + dir);
+    var d = await api((S.share ? 's/list?s=' + S.share.id + '&dir=' : 'list?dir=') + dir);
     S.dir = d.dir.id; S.path = d.path; S.items = d.items; S.sel.clear(); S.rows = {};
     renderAll(true);
   } catch (e) {
+    if (S.share && e.status === 403) { initShare(S.share.id); return; }
     if (e.message.indexOf('登录') < 0) toast(e.message, 'err');
     if (dir !== 'root') { history.replaceState(null, '', location.pathname); load('root'); }
   } finally { bar(false); }
 }
 function reload() { return S.mode === 'search' ? doSearch(S.q) : load(S.dir); }
-
 function bindSearch() {
   var t;
   UI.sInp.addEventListener('input', function () {
@@ -1655,7 +1837,6 @@ async function doSearch(q) {
     renderAll(true);
   } catch (e) { toast(e.message, 'err'); } finally { bar(false); }
 }
-
 /* ---------- 渲染 ---------- */
 var SORTS = [['name', 1, '名称 ↑'], ['name', -1, '名称 ↓'], ['time', -1, '时间 ↓'], ['time', 1, '时间 ↑'], ['size', -1, '大小 ↓'], ['size', 1, '大小 ↑']];
 function sorted() {
@@ -1664,8 +1845,8 @@ function sorted() {
     if (a.t !== b.t) return a.t === 'd' ? -1 : 1;
     var r = 0;
     if (k === 'size') r = a.s - b.s; else if (k === 'time') r = a.m - b.m;
-    if (!r) r = a.n.localeCompare(b.n, 'zh', { numeric: true, sensitivity: 'base' }) * (k === 'name' ? 1 : 1);
-    return k === 'name' ? r * d : r * d;
+    if (!r) r = a.n.localeCompare(b.n, 'zh', { numeric: true, sensitivity: 'base' });
+    return r * d;
   });
 }
 function renderAll(anim) { renderCrumb(); renderList(anim); syncSel(); }
@@ -1676,7 +1857,7 @@ function renderCrumb() {
     c.appendChild(el('a', { class: 'cur', text: '搜索“' + S.q + '”' }));
     return;
   }
-  var all = [{ id: 'root', n: '全部文件' }].concat(S.path);
+  var all = [{ id: 'root', n: S.share ? (S.share.title || '分享') : '全部文件' }].concat(S.path);
   all.forEach(function (p, i) {
     var last = i === all.length - 1;
     c.appendChild(el('a', { class: last ? 'cur' : '', style: 'animation-delay:' + i * 40 + 'ms', onclick: last ? null : function () { go(p.id); } }, i === 0 ? icon('home') : null, p.n));
@@ -1696,7 +1877,7 @@ function renderList(anim) {
   UI.sortBtn.textContent = '排序：' + SORTS[S.sort][2];
   if (!items.length) {
     UI.rows.appendChild(el('div', { class: 'empty' }, icon('inbox'), el('div', { text: S.mode === 'search' ? '没有找到匹配的文件' : '这个文件夹是空的' }),
-      S.mode === 'search' ? null : el('div', { style: 'font-size:13px;margin-top:4px', text: '点击右下角的按钮上传文件，或把文件拖到这里' })));
+      (S.mode === 'search' || S.share) ? null : el('div', { style: 'font-size:13px;margin-top:4px', text: '点击右下角的按钮上传文件，或把文件拖到这里' })));
     return;
   }
   items.forEach(function (it, i) {
@@ -1725,12 +1906,11 @@ function syncSel() {
   UI.cnt.innerHTML = '';
   UI.cnt.appendChild(document.createTextNode(total + '个项目'));
   if (n) UI.cnt.appendChild(el('small', { text: '已选择 ' + n + ' 项' }));
-  UI.gIdle.classList.toggle('hide', n > 0);
-  UI.gSel.classList.toggle('hide', n === 0);
-  UI.bRename.classList.toggle('off', n !== 1);
+  if (UI.gIdle) UI.gIdle.classList.toggle('hide', n > 0);
+  if (UI.gSel) UI.gSel.classList.toggle('hide', n === 0);
+  if (UI.bRename) UI.bRename.classList.toggle('off', n !== 1);
 }
 function selItems() { return S.items.filter(function (x) { return S.sel.has(x.id); }); }
-
 /* ---------- 文件操作 ---------- */
 async function opMkdir() {
   var v = await askText('新建文件夹', '', '创建');
@@ -1755,11 +1935,12 @@ async function moveCopy(kind, title, okText, doing, done) {
     toast(done, 'ok'); reload();
   } catch (e) {}
 }
-function opDownload() {
-  var items = selItems(); if (!items.length) return;
+function doDownload(items) {
+  if (!items.length) { toast('没有可下载的内容', 'err'); return; }
   if (items.length === 1 && items[0].t === 'f') download(fileURL(items[0].id, true));
-  else { download('/api/zip?ids=' + items.map(function (x) { return x.id; }).join(',')); toast('已开始打包下载，请留意浏览器下载列表', 'ok', 3200); }
+  else { download(zipURL(items.map(function (x) { return x.id; }).join(','))); toast('已开始打包下载，请留意浏览器下载列表', 'ok', 3200); }
 }
+function opDownload() { doDownload(selItems()); }
 async function opDelete() {
   var items = selItems(); if (!items.length) return;
   var name = items.length === 1 ? '“' + items[0].n + '”' : '这 ' + items.length + ' 个项目';
@@ -1767,7 +1948,189 @@ async function opDelete() {
   if (!ok) return;
   try { await run('正在删除…', function () { return api('delete', { json: { ids: items.map(function (x) { return x.id; }) } }); }); toast('已删除', 'ok'); reload(); } catch (e) {}
 }
-
+/* ================= 分享 ================= */
+function shareLink(id) { return location.origin + '/s/' + id; }
+function shareText(r) { return '分享：' + r.title + '\n链接：' + shareLink(r.id) + (r.code ? '\n提取码：' + r.code : ''); }
+function randCode() {
+  var cs = 'abcdefghjkmnpqrstuvwxyz23456789', a = new Uint8Array(6), s = '';
+  crypto.getRandomValues(a);
+  for (var i = 0; i < a.length; i++) s += cs.charAt(a[i] % cs.length);
+  return s;
+}
+function segment(opts, val, cb) {
+  var box = el('div', { class: 'seg full' }), cur = val;
+  function paint() { Array.prototype.forEach.call(box.children, function (b) { b.classList.toggle('on', b._v === cur); }); }
+  opts.forEach(function (o) {
+    var b = el('button', { type: 'button', text: o[1], onclick: function () { cur = o[0]; paint(); if (cb) cb(cur); } });
+    b._v = o[0]; box.appendChild(b);
+  });
+  paint();
+  return { el: box, get: function () { return cur; } };
+}
+function field(label, ctl) { return el('div', { class: 'fld' }, el('span', { class: 'fl', text: label }), ctl); }
+async function opShare() {
+  var items = selItems(); if (!items.length) return;
+  var ti = el('input', { class: 'inp', type: 'text', maxlength: '60', autocomplete: 'off', spellcheck: 'false', placeholder: '给这次分享起个主题' });
+  ti.value = items.length === 1 ? items[0].n : items[0].n + ' 等 ' + items.length + ' 项';
+  var dseg = segment([[1, '1 天'], [7, '7 天'], [30, '30 天'], [0, '永久有效']], 7);
+  var mode = 'random';
+  var ci = el('input', { class: 'inp', type: 'text', maxlength: '16', autocomplete: 'off', spellcheck: 'false' });
+  var rf = el('button', { class: 'ib', type: 'button', title: '重新生成', 'aria-label': '重新生成', onclick: function () { ci.value = randCode(); } }, icon('refresh'));
+  var crow = el('div', { class: 'cprow' }, ci, rf);
+  var chint = el('div', { class: 'hint' });
+  function setMode(m) {
+    mode = m;
+    if (m === 'none') { crow.style.display = 'none'; chint.textContent = '任何拿到链接的人都可以访问'; return; }
+    crow.style.display = '';
+    if (m === 'random') { ci.readOnly = true; rf.style.display = ''; ci.value = randCode(); chint.textContent = '已为你生成提取码，可点击右侧按钮重新生成'; }
+    else { ci.readOnly = false; rf.style.display = 'none'; ci.value = ''; ci.placeholder = '4–16 位字母或数字'; chint.textContent = '请输入 4–16 位字母或数字'; ci.focus(); }
+  }
+  var mseg = segment([['none', '无提取码'], ['random', '随机生成'], ['custom', '自定义']], 'random', setMode);
+  setMode('random');
+  var body = el('div', null, field('分享主题', ti), field('有效期', dseg.el), field('提取码', el('div', null, mseg.el, el('div', { style: 'height:8px' }), crow, chint)));
+  var r = await dialog({
+    title: '分享（共 ' + items.length + ' 项）', body: body, ok: '分享', wide: true, focus: ti,
+    check: async function () {
+      var c = mode === 'none' ? '' : ci.value.trim();
+      if (mode !== 'none' && !/^[A-Za-z0-9]{4,16}$/.test(c)) { toast('提取码须为 4–16 位字母或数字', 'err'); ci.focus(); return false; }
+      try {
+        return await run('正在创建分享…', function () {
+          return api('share/create', { json: { ids: items.map(function (x) { return x.id; }), title: ti.value.trim(), days: dseg.get(), code: c } });
+        });
+      } catch (e) { return false; }
+    }
+  });
+  if (r) showShareResult(r);
+}
+function cprow(text) {
+  var i = el('input', { class: 'inp', readonly: true });
+  i.value = text;
+  i.addEventListener('focus', function () { i.select(); });
+  return el('div', { class: 'cprow' }, i, el('button', { class: 'btn pri', type: 'button', onclick: function () { copyText(text); } }, icon('copy'), '复制'));
+}
+function showShareResult(r) {
+  var kids = [field('分享链接', cprow(shareLink(r.id)))];
+  if (r.code) {
+    kids.push(field('提取码', cprow(r.code)));
+    kids.push(el('button', { class: 'btn', type: 'button', style: 'width:100%;margin-bottom:12px', onclick: function () { copyText(shareText(r)); } }, icon('copy'), '复制链接和提取码'));
+  }
+  kids.push(el('p', { style: 'font-size:12.5px', text: (r.exp ? '有效期至 ' + fmtTime(r.exp) : '永久有效') + '。可在主界面底部的“我的分享”中查看或删除。' }));
+  dialog({ title: '分享已创建', body: el('div', null, kids), ok: '完成', single: true, wide: true });
+}
+function openPage(title) {
+  var v = el('div', { class: 'setv' });
+  document.body.appendChild(v);
+  var ent = { esc: close, close: function () {} };
+  MASKS.push(ent);
+  function close() { var i = MASKS.indexOf(ent); if (i >= 0) MASKS.splice(i, 1); v.classList.remove('show'); setTimeout(function () { v.remove(); }, 400); }
+  requestAnimationFrame(function () { requestAnimationFrame(function () { v.classList.add('show'); }); });
+  var box = el('div', { class: 'sin' }, el('div', { class: 'sh' }, el('button', { class: 'ib', 'aria-label': '返回', onclick: close }, icon('chev')), el('h2', { text: title })));
+  v.appendChild(box);
+  return { box: box, close: close };
+}
+async function openShares() {
+  var pg = openPage('我的分享');
+  var holder = el('div');
+  pg.box.appendChild(holder);
+  holder.appendChild(el('div', { class: 'skel' }, el('i'), el('i'), el('i')));
+  async function refresh() {
+    try { var d = await api('share/list'); draw(d.items); }
+    catch (e) { holder.innerHTML = ''; holder.appendChild(el('div', { class: 'sc' }, el('div', { class: 'empty' }, icon('alert'), el('div', { text: '加载失败：' + e.message })))); }
+  }
+  async function del(s) {
+    var ok = await confirmBox('删除分享', '将删除分享“' + s.title + '”，该分享链接会立即失效（不会删除原文件）。', '删除', true);
+    if (!ok) return;
+    try { await run('正在删除…', function () { return api('share/delete', { json: { ids: [s.id] } }); }); toast('已删除分享', 'ok'); refresh(); } catch (e) {}
+  }
+  function row(s) {
+    var link = shareLink(s.id);
+    var names = s.count ? s.names.join('、') + (s.count > s.names.length ? ' 等 ' + s.count + ' 项' : '') : '（内容已被删除）';
+    return el('div', { class: 'shi' + (s.expired ? ' exp' : '') },
+      el('span', { class: 'fi t-dir' }, icon('link')),
+      el('div', { class: 'shm' },
+        el('div', { class: 'sht' }, el('span', { class: 'n', text: s.title, title: s.title }), el('span', { class: 'tag ' + (s.expired ? 'bad' : 'ok'), text: s.expired ? '已过期' : '有效' })),
+        el('div', { class: 'shs', text: '包含：' + names }),
+        el('div', { class: 'shs', text: '创建于 ' + fmtTime(s.created) + '  ·  ' + (s.exp ? '有效期至 ' + fmtTime(s.exp) : '永久有效') + '  ·  ' + (s.code ? '提取码：' + s.code : '无提取码') }),
+        el('a', { class: 'shl', href: link, target: '_blank', rel: 'noopener', text: link })),
+      el('div', { class: 'sha' },
+        el('button', { class: 'ib', title: s.code ? '复制链接和提取码' : '复制链接', 'aria-label': '复制', onclick: function () { copyText(s.code ? shareText(s) : link); } }, icon('copy')),
+        el('button', { class: 'ib danger', title: '删除分享', 'aria-label': '删除分享', onclick: function () { del(s); } }, icon('trash'))));
+  }
+  function draw(items) {
+    holder.innerHTML = '';
+    if (!items.length) {
+      holder.appendChild(el('div', { class: 'sc' }, el('div', { class: 'empty' }, icon('inbox'), el('div', { text: '还没有分享记录' }),
+        el('div', { style: 'font-size:13px;margin-top:4px', text: '在主界面选中文件或文件夹后，点击右下角的分享按钮即可创建' }))));
+      return;
+    }
+    var card = el('div', { class: 'sc' }, el('h3', { text: '共 ' + items.length + ' 条分享记录' }));
+    items.forEach(function (s) { card.appendChild(row(s)); });
+    holder.appendChild(card);
+  }
+  refresh();
+}
+/* ---------- 分享页（访客视图） ---------- */
+function showShareError(msg) {
+  var app = $('#app'); app.innerHTML = ''; UI = {};
+  app.appendChild(el('div', { class: 'login' }, el('div', { class: 'lcard' }, logoNode(), el('h1', { text: '无法访问分享' }), el('div', { class: 'lsub', style: 'margin-bottom:0', text: msg }))));
+}
+function showShareCode(info) {
+  var app = $('#app'); app.innerHTML = ''; UI = {};
+  var inp = el('input', { class: 'inp', type: 'text', placeholder: '请输入提取码', autocomplete: 'off', spellcheck: 'false', maxlength: '16' });
+  var err = el('div', { class: 'lerr' });
+  var btn = el('button', { class: 'btn pri block', type: 'submit', text: '提取文件' });
+  var card = el('form', { class: 'lcard' }, logoNode(), el('h1', { text: info.title }), el('div', { class: 'lsub', text: '该分享需要提取码才能访问' }), inp, err, btn);
+  card.addEventListener('submit', async function (e) {
+    e.preventDefault();
+    if (!inp.value.trim()) return;
+    btn.disabled = true; err.textContent = '';
+    try {
+      var r = await fetch('/api/s/verify', { method: 'POST', credentials: 'same-origin', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ s: S.share.id, code: inp.value.trim() }) });
+      var d = await r.json().catch(function () { return {}; });
+      if (!r.ok) throw new Error(d.error || '验证失败');
+      card.classList.add('out');
+      setTimeout(function () { initShare(S.share.id); }, 320);
+    } catch (ex) {
+      err.textContent = ex.message; btn.disabled = false;
+      card.classList.remove('shake'); void card.offsetWidth; card.classList.add('shake'); inp.select();
+    }
+  });
+  app.appendChild(el('div', { class: 'login' }, card));
+  document.title = info.title + ' - ' + S.cfg.title;
+  setTimeout(function () { inp.focus(); }, 100);
+}
+async function initShare(sid) {
+  S.share = { id: sid }; S.ready = false;
+  try {
+    var r = await fetch('/api/s/info?s=' + sid, { credentials: 'same-origin' });
+    var d = await r.json().catch(function () { return {}; });
+    if (!r.ok) { showShareError(d.error || ('请求失败（HTTP ' + r.status + '）')); return; }
+    S.share = { id: sid, title: d.title, exp: d.exp, created: d.created };
+    if (d.needCode && !d.ok) showShareCode(d); else startShare();
+  } catch (e) { showShareError('无法连接服务器，请检查网络后刷新重试'); }
+}
+function startShare() {
+  S.ready = true; S.items = []; S.sel.clear(); S.rows = {}; S.mode = 'dir'; S.dir = 'root';
+  var app = $('#app'); app.innerHTML = '';
+  UI = {};
+  UI.logo = el('div'); UI.title = el('div', { class: 'bt' });
+  UI.themeBtn = el('button', { class: 'ib', 'aria-label': '切换主题', onclick: toggleTheme });
+  UI.brand = el('div', { class: 'brand', style: 'cursor:default' }, UI.logo, UI.title);
+  var hdr = el('header', { class: 'hdr' }, el('div', { class: 'hin' }, UI.brand, el('div', { class: 'hr' }, UI.themeBtn)));
+  var info = el('div', { class: 'shinfo' }, el('div', { class: 'shit', text: S.share.title }),
+    el('div', { class: 'shis', text: '分享于 ' + fmtTime(S.share.created) + '  ·  ' + (S.share.exp ? '有效期至 ' + fmtTime(S.share.exp) : '永久有效') }));
+  UI.crumb = el('nav', { class: 'crumb' });
+  var card = buildCard();
+  var main = el('div', { id: 'main' }, hdr, el('div', { class: 'wrap' }, info, UI.crumb, card), el('div', { class: 'foot' }));
+  UI.bRename = null;
+  UI.gIdle = el('div', { class: 'fg' }, fab('download', '下载全部', function () { doDownload(S.items); }, 'pri', 0));
+  UI.gSel = el('div', { class: 'fg hide' }, fab('download', '下载所选', opDownload, 'pri', 0));
+  UI.fabs = el('div', { class: 'fabs' }, UI.gIdle, UI.gSel);
+  app.appendChild(main); app.appendChild(UI.fabs);
+  renderBrand(); applyTheme();
+  document.title = S.share.title + ' - ' + S.cfg.title;
+  load(hashDir());
+}
 /* ================= 上传 ================= */
 var U = { tasks: [], running: false, dirCache: {}, timer: null, wl: null };
 function getThreads() {
@@ -1778,10 +2141,20 @@ function getThreads() {
   return mobile ? Math.min(d, 2) : d;
 }
 function enqueue(list) {
-  if (!list.length) return;
+  if (!list || !list.length) return;
   if (!U.running) U.tasks = [];
+  // 去重：同一目录下、相同相对路径/文件名/大小/修改时间，且仍在排队或上传中的任务不再重复创建
+  var seen = {};
+  U.tasks.forEach(function (t) { if (t.status === 'wait' || t.status === 'up') seen[t.sig] = 1; });
+  var fresh = [];
   list.forEach(function (x) {
-    U.tasks.push({ id: uid(), file: x.file, name: x.file.name, size: x.file.size, rel: x.rel || [], base: S.dir, status: 'wait', done: 0, loaded: 0, speed: 0, fly: {}, samples: [], err: '' });
+    var sig = S.dir + '|' + (x.rel || []).join('/') + '|' + x.file.name + '|' + x.file.size + '|' + x.file.lastModified;
+    if (seen[sig]) return;
+    seen[sig] = 1; x.sig = sig; fresh.push(x);
+  });
+  if (!fresh.length) return;
+  fresh.forEach(function (x) {
+    U.tasks.push({ id: uid(), sig: x.sig, file: x.file, name: x.file.name, size: x.file.size, rel: x.rel || [], base: S.dir, status: 'wait', done: 0, loaded: 0, speed: 0, fly: {}, samples: [], err: '' });
   });
   UI.ub.classList.add('show'); UI.ub.classList.remove('min');
   renderTasks();
@@ -1807,20 +2180,26 @@ function paintTask(t) {
   u.bar.style.width = pct + '%';
   u.row.className = 'ut s-' + t.status;
   var txt = '';
-  if (t.status === 'wait') txt = '等待上传 · ' + fmtSize(t.size);
+  if (t.status === 'wait') txt = '等待上传 · 共 ' + fmtSize(t.size);
   else if (t.status === 'up') {
-    if (t.finishing) txt = '正在写入仓库…';
+    if (t.finishing) txt = '正在写入仓库… · 共 ' + fmtSize(t.size);
     else {
       var left = t.speed > 0 ? (t.size - t.loaded) / t.speed : NaN;
-      txt = pct.toFixed(0) + '%  ·  ' + (t.speed > 0 ? fmtSize(t.speed) + '/s' : '准备中') + '  ·  剩余 ' + fmtEta(left);
+      txt = '已上传 ' + fmtSize(t.loaded) + ' / ' + fmtSize(t.size) + '（' + pct.toFixed(0) + '%）  ·  ' + (t.speed > 0 ? fmtSize(t.speed) + '/s' : '准备中') + '  ·  剩余 ' + fmtEta(left);
     }
-  } else if (t.status === 'ok') txt = '已完成 · ' + fmtSize(t.size);
-  else if (t.status === 'err') txt = '失败：' + t.err;
+  } else if (t.status === 'ok') txt = '已完成 · ' + fmtSize(t.size) + ' / ' + fmtSize(t.size);
+  else if (t.status === 'err') txt = '失败：' + t.err + '（已上传 ' + fmtSize(t.loaded) + ' / ' + fmtSize(t.size) + '）';
   u.stat.textContent = txt; u.stat.title = txt;
   var b = u.btn; b.innerHTML = ''; b.onclick = null; b.style.display = '';
   if (t.status === 'wait' || t.status === 'up') { b.appendChild(icon('x')); b.title = '取消'; b.onclick = function () { cancelTask(t); }; }
   else if (t.status === 'err') { b.appendChild(icon('refresh')); b.title = '重试'; b.onclick = function () { t.status = 'wait'; paintTask(t); runQueue(); }; }
   else b.style.display = 'none';
+}
+function paintTotal() {
+  if (!UI.ubS) return;
+  var l = 0, tot = 0;
+  U.tasks.forEach(function (t) { tot += t.size; l += t.status === 'ok' ? t.size : (t.status === 'up' ? t.loaded : 0); });
+  UI.ubS.textContent = U.running ? fmtSize(l) + ' / ' + fmtSize(tot) : '';
 }
 function paintHead() {
   var tot = U.tasks.length, ok = 0, bad = 0, wait = 0;
@@ -1834,6 +2213,9 @@ function paintHead() {
   if (U.running || wait) UI.ubT.appendChild(el('div', { class: 'spin', style: 'width:16px;height:16px;border-width:2px' }));
   else if (!bad) UI.ubT.appendChild(icon('check')); else UI.ubT.appendChild(icon('alert'));
   UI.ubT.appendChild(el('span', { text: txt }));
+  UI.ubS = el('small', { class: 'ubs' });
+  UI.ubT.appendChild(UI.ubS);
+  paintTotal();
   UI.ubX.style.display = (U.running || wait) ? 'none' : '';
   UI.uploading = U.running;
 }
@@ -1847,7 +2229,6 @@ function cancelTask(t, silent) {
   }
 }
 function abortFly(t) { Object.keys(t.fly).forEach(function (k) { try { t.fly[k].x.abort(); } catch (e) {} }); }
-
 function tick() {
   var now = Date.now();
   U.tasks.forEach(function (t) {
@@ -1860,6 +2241,7 @@ function tick() {
     t.speed = b.t > a.t ? Math.max(0, (b.b - a.b) / ((b.t - a.t) / 1000)) : 0;
     paintTask(t);
   });
+  paintTotal();
 }
 async function runQueue() {
   if (U.running) return;
@@ -1879,7 +2261,6 @@ async function runQueue() {
   if (U.tasks.filter(function (t) { return t.status === 'ok'; }).length > okBefore && S.ready) reload();
 }
 window.addEventListener('beforeunload', function (e) { if (U.running) { e.preventDefault(); e.returnValue = ''; } });
-
 async function ensureDirs(base, rel) {
   if (!rel.length) return base;
   var key = base + '/' + rel.join('/');
@@ -1971,17 +2352,23 @@ async function uploadFile(t) {
   }
   t.fly = {}; paintTask(t);
 }
-
 /* ---------- 拖拽上传 ---------- */
+var dropBound = false;
 function bindDrop() {
+  if (dropBound) return; // 只绑定一次，避免重复登录/重新渲染后监听器叠加导致任务被创建多次
+  dropBound = true;
   var n = 0;
   function hasFiles(e) { return e.dataTransfer && Array.prototype.indexOf.call(e.dataTransfer.types || [], 'Files') >= 0; }
-  window.addEventListener('dragenter', function (e) { if (!S.ready || !hasFiles(e)) return; n++; UI.drop.classList.add('show'); });
-  window.addEventListener('dragleave', function (e) { if (!S.ready || !hasFiles(e)) return; n = Math.max(0, n - 1); if (!n) UI.drop.classList.remove('show'); });
-  window.addEventListener('dragover', function (e) { if (S.ready && hasFiles(e)) e.preventDefault(); });
+  function active() { return S.ready && !S.share && UI.drop; }
+  window.addEventListener('dragenter', function (e) { if (!active() || !hasFiles(e)) return; n++; UI.drop.classList.add('show'); });
+  window.addEventListener('dragleave', function (e) { if (!active() || !hasFiles(e)) return; n = Math.max(0, n - 1); if (!n) UI.drop.classList.remove('show'); });
+  window.addEventListener('dragover', function (e) { if (active() && hasFiles(e)) e.preventDefault(); });
   window.addEventListener('drop', async function (e) {
-    if (!S.ready || !hasFiles(e)) return;
-    e.preventDefault(); n = 0; UI.drop.classList.remove('show');
+    if (!active() || !hasFiles(e)) return;
+    e.preventDefault();
+    if (e.__gpHandled) return; // 同一个 drop 事件只处理一次
+    e.__gpHandled = true;
+    n = 0; UI.drop.classList.remove('show');
     var list = await collectDrop(e.dataTransfer.items);
     enqueue(list);
   });
@@ -2004,7 +2391,6 @@ async function collectDrop(items) {
   for (var k = 0; k < entries.length; k++) await walk(entries[k], []);
   return out;
 }
-
 /* ================= 预览 ================= */
 function openPreview(item) {
   var list = S.items.filter(function (x) { return x.t === 'f' && PREV[ftype(x.n)]; });
@@ -2023,7 +2409,6 @@ function openPreview(item) {
   function onKey(e) { if (MASKS[MASKS.length - 1] !== m) return; if (e.key === 'ArrowLeft') nav(-1); else if (e.key === 'ArrowRight') nav(1); }
   document.addEventListener('keydown', onKey);
   m.onclose = function () { document.removeEventListener('keydown', onKey); body.innerHTML = ''; };
-
   function show(i) {
     idx = i; var it = list[i], my = ++seq, typ = ftype(it.n);
     title.textContent = ''; title.appendChild(document.createTextNode(it.n)); title.appendChild(el('small', { text: fmtSize(it.s) + (list.length > 1 ? '  ·  ' + (i + 1) + ' / ' + list.length : '') }));
@@ -2045,6 +2430,16 @@ function openPreview(item) {
       wrap.appendChild(el('audio', { src: url, controls: true, style: 'width:min(420px,86%);margin-top:14px', onerror: function () { fail('浏览器无法播放此音频格式，请下载后收听'); } })); requestAnimationFrame(ready);
     } else if (typ === 'pdf') {
       wrap.appendChild(el('iframe', { src: url, title: it.n })); requestAnimationFrame(ready);
+    } else if (typ === 'office') {
+      body.appendChild(spin);
+      officeSrc(it).then(function (u) {
+        if (my !== seq) return;
+        var fr = el('iframe', { title: it.n, allowfullscreen: true });
+        fr.onload = ready;
+        fr.src = 'https://view.officeapps.live.com/op/embed.aspx?src=' + encodeURIComponent(u);
+        wrap.appendChild(fr);
+        setTimeout(ready, 20000);
+      }).catch(function (e) { fail(e.message); });
     } else if (typ === 'txt' || typ === 'code') {
       body.appendChild(spin);
       var LIM = 512 * 1024;
@@ -2065,7 +2460,6 @@ function openPreview(item) {
   }
   show(idx);
 }
-
 /* ================= 设置 ================= */
 async function openSettings() {
   var v = el('div', { class: 'setv' });
@@ -2074,8 +2468,6 @@ async function openSettings() {
   MASKS.push(ent);
   function close() { var i = MASKS.indexOf(ent); if (i >= 0) MASKS.splice(i, 1); v.classList.remove('show'); setTimeout(function () { v.remove(); }, 400); }
   requestAnimationFrame(function () { requestAnimationFrame(function () { v.classList.add('show'); }); });
-
-  var cfg = { title: S.cfg.title, logo: S.cfg.logo, repo: '…', branch: '…', stats: null };
   var statEl = el('div', { class: 'kv', text: '加载中…' }), repoEl = el('div', { class: 'kv', text: '…' });
   var titleInp = el('input', { class: 'inp', maxlength: '60', placeholder: 'Gitpan' }); titleInp.value = S.cfg.title;
   var logoBox = el('div'), logoActs = el('div', { class: 'acts' });
@@ -2107,12 +2499,10 @@ async function openSettings() {
     try { var r = await run('正在保存…', function () { return api('config', { method: 'PUT', json: { title: t } }); }); S.cfg.title = r.title; titleInp.value = r.title; renderBrand(); toast('已保存', 'ok'); } catch (e) {}
   }
   titleInp.addEventListener('keydown', function (e) { if (e.key === 'Enter') saveTitle(); });
-
   var thSel = el('select', { class: 'inp' }, el('option', { value: '', text: '自动（推荐）' }));
   for (var i = 1; i <= 6; i++) thSel.appendChild(el('option', { value: String(i), text: i + ' 线程' }));
   thSel.value = ls('gp_threads') || '';
   thSel.onchange = function () { ls('gp_threads', thSel.value); };
-
   var seg = el('div', { class: 'seg' });
   [['auto', '自动'], ['light', '浅色'], ['dark', '深色']].forEach(function (o) {
     var b = el('button', { text: o[1], onclick: function () { ls('gp_theme', o[0]); applyTheme(); mark(); } });
@@ -2120,10 +2510,8 @@ async function openSettings() {
   });
   function mark() { var cur = ls('gp_theme') || 'auto'; Array.prototype.forEach.call(seg.children, function (b) { b.classList.toggle('on', b.dataset.k === cur); }); }
   mark();
-
   function sec(i, h) { var c = Array.prototype.slice.call(arguments, 2); return el('div', { class: 'sc', style: '--i:' + i }, el('h3', { text: h }), c); }
   function row(label, hint, ctl) { return el('div', { class: 'sr' }, el('div', { class: 'sl' }, label, hint ? el('small', { text: hint }) : null), ctl); }
-
   v.appendChild(el('div', { class: 'sin' },
     el('div', { class: 'sh' }, el('button', { class: 'ib', 'aria-label': '返回', onclick: close }, icon('chev')), el('h2', { text: '设置' })),
     sec(0, '站点', row('网站标题', '显示在页面左上角和浏览器标签页', el('div', { class: 'acts' }, titleInp, el('button', { class: 'btn pri', onclick: saveTitle, text: '保存' }))),
@@ -2155,7 +2543,6 @@ function cropLogo(file) {
     im.src = url;
   });
 }
-
 /* ================= 启动 ================= */
 (async function init() {
   try {
@@ -2166,6 +2553,8 @@ function cropLogo(file) {
     S.cfg.title = d.title || 'Gitpan'; S.cfg.logo = d.logo || 0;
     if (d.warn) setTimeout(function () { toast(d.warn, 'err', 6000); }, 400);
     setMeta();
+    var sm = /^\/s\/([0-9a-f]{16})\/?$/.exec(location.pathname);
+    if (sm) { initShare(sm[1]); return; }
     if (d.authed) startApp(); else showLogin();
   } catch (e) {
     $('#app').appendChild(el('div', { class: 'setup' }, el('h1', { text: '无法连接服务器' }), el('p', { class: 'lsub', style: 'margin-top:8px;line-height:1.7', text: (e && e.message) || '请检查网络后刷新重试。' })));
